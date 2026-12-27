@@ -71,6 +71,10 @@ fn follow_member(
     if follower == leader || !is_creature(game.world, follower) {
         return;
     }
+    #[cfg(feature = "coop")]
+    if crate::game::party::GuestControlled::owns(game.world, follower) {
+        return;
+    }
     let Some(slot) = slot_of(game.world, follower, leader) else {
         return;
     };
@@ -163,6 +167,10 @@ pub fn party_after_conversation(
     }
     let leader = controlled(game.world.party_state());
     for member in members(game.world) {
+        #[cfg(feature = "coop")]
+        if crate::game::party::GuestControlled::owns(game.world, member) {
+            continue;
+        }
         if member == leader
             || game.world.get(member).is_none()
             || perception::still_perceived_in_own_range(game.world, member, leader, view, ray)

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [features]
 # The game's own interface is the default; `--no-default-features` builds without Ruffle.
 default = ["gui"]
+coop = ["dep:paragon-coop", "paragon-core/coop"]
 # The remote control server (issue #16): built in only with this, listening only with
 # PARAGON_REMOTE set.
 remote = ["bevy/bevy_remote", "dep:async-channel"]
@@ -31,6 +32,7 @@ half = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 paragon-assets.workspace = true
 paragon-core.workspace = true
+paragon-coop = { path = "../paragon-coop", optional = true }
 paragon-native.workspace = true
 paragon-plugin.workspace = true
 paragon-wasm.workspace = true

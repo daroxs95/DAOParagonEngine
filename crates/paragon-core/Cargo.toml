@@ -27,6 +27,7 @@ paragon-video = { workspace = true }
 
 # The command step's bare host (`game::carry_out::tests::Bare`), for other crates' tests that run the game's scripts.
 [features]
+coop = []
 test-support = []
 
 [lints]

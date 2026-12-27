@@ -272,7 +272,7 @@ impl LoadScreen {
     }
 
     /// The screen is up, through its Outro until the scene is down, or a load has begun that puts it up next frame.
-    #[cfg(feature = "remote")]
+    #[cfg(any(feature = "remote", feature = "coop"))]
     pub fn shown(&self) -> bool {
         self.up || self.pending
     }

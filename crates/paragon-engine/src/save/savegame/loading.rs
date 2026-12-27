@@ -105,7 +105,7 @@ impl LoadTracker {
         }
     }
 
-    #[cfg(any(feature = "remote", test))]
+    #[cfg(any(feature = "remote", feature = "coop", test))]
     pub fn is_pending(&self) -> bool {
         self.current
             .as_ref()

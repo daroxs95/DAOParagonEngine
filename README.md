@@ -2,6 +2,8 @@
 
 A modern, open-source 64-bit engine reimplementation of **Dragon Age: Origins**, built in Rust on [Bevy](https://bevyengine.org).
 
+**Experimental companion co-op** is available on this branch. One friend can join from another PC, follow an existing companion with an independent camera and issue movement and combat orders. See the [two-PC setup and controls](docs/COMPANION_COOP.md). The upstream v0.2.0 downloads do not include this feature.
+
 <p align="center">
   <img src="docs/screenshots/honnleath.jpg" alt="Honnleath" width="32%">
   <img src="docs/screenshots/redcliffe.jpg" alt="Redcliffe" width="32%">

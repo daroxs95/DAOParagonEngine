@@ -1,0 +1,538 @@
+//! One guest drives an existing companion through the game's own player orders. The game,
+//! including pathfinding, perception, script events and ability costs, stays on the host.
+
+use bevy::prelude::*;
+use paragon_core::{
+    ai::in_way::FLAG_FOLLOW,
+    game::{
+        Game,
+        combat::{self, HEALTH, ability},
+        commands::{CommandData, Location, MOVE_TO_LOCATION},
+        effects::{FLAG_DISABLE_COMBAT, FLAG_DISABLE_INPUT, FLAG_MOVEMENT_DISABLED, queries::effects_flags},
+        party::{GuestControlled, follow, membership, selection},
+    },
+    gui::{GameMode, explore_actions, quickbar},
+    scripting::value::OBJECT_INVALID,
+    tables::abi_base,
+    world::{World as Rules, game::Data, properties::PropertyValue},
+};
+
+use crate::{
+    conversation::{
+        cutscene::Cutscenes,
+        dialogue::{open_conversation::Dialogue, talks::Talks},
+    },
+    coords::to_bevy,
+    save::savegame::loading::LoadTracker,
+    scripting::rules,
+    ui::loadscreen::LoadScreen,
+    vector::{ToCore, ToGlam},
+    world::transition::ActiveLoad,
+};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct GuestInput {
+    /// Camera-relative keys already rotated into game XY. Never a position supplied by a peer.
+    pub direction: Vec2,
+    pub cycle: bool,
+    pub attack: bool,
+    pub ability: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct GuestView {
+    pub actor: Option<u32>,
+    /// Feet in Bevy world coordinates.
+    pub position: Vec3,
+    pub name: String,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub ability: String,
+    pub status: &'static str,
+    pub paused: bool,
+}
+
+const REACH: f32 = 25.0;
+const WALK_AHEAD: f32 = 2.5;
+const RETARGET_MS: i64 = 120;
+
+#[derive(Clone, Copy)]
+struct Walk {
+    id: u64,
+    goal: paragon_core::math::Vec3,
+    direction: Vec2,
+    sent_ms: i64,
+}
+
+#[derive(Resource)]
+struct Seat {
+    actor: u32,
+    entity: Entity,
+    area: u32,
+    generation: u32,
+    walk: Option<Walk>,
+    // Holding a direction across an attack must not immediately replace the order with a move.
+    wait_for_neutral: bool,
+    notice: Option<(&'static str, i64)>,
+}
+
+fn available(w: &Rules, id: u32, area: u32) -> bool {
+    let party = w.party_state();
+    id != w.hero()
+        && id != selection::controlled(party)
+        && !party.selection.ids().contains(&id)
+        && w.activity(id).is_some_and(|a| a.is_active() && !a.destroy_pending)
+        && w.creature(id).is_some_and(|c| c.control.controllable)
+        && !w.creature_dead(id)
+        && w.place(id)
+            .is_some_and(|p| p.area == area && p.position.glam().is_finite())
+}
+
+/// Keep the simulation and visible models near both players alive. Story scenes retain
+/// their own level-of-detail origin. A disconnected guest contributes no extra origin.
+pub(crate) fn guest_focus(w: &Rules) -> Option<paragon_core::math::Vec3> {
+    let seat = w.ecs().get_resource::<Seat>()?;
+    if !w.game_mode_controller().mode().is_explore_or_combat() || !GuestControlled::owns(w, seat.actor) {
+        return None;
+    }
+    Some(w.place(seat.actor)?.position)
+}
+
+/// Re-check the active roster every frame. A host selection (including multi-select) wins.
+fn choose(w: &Rules, area: u32, previous: Option<u32>, cycle: bool) -> Option<u32> {
+    let roster = w.party_state().membership.active();
+    let start = previous
+        .and_then(|id| roster.iter().position(|&m| m == id))
+        .map_or(0, |i| i + usize::from(cycle));
+    roster
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(roster.len())
+        .copied()
+        .find(|&id| available(w, id, area))
+}
+
+fn nearest_enemy(w: &Rules, actor: u32) -> Option<u32> {
+    closest_hostile(w, actor, w.creature(actor)?.perception.perceived())
+}
+
+fn closest_hostile(w: &Rules, actor: u32, perceived: impl Iterator<Item = u32>) -> Option<u32> {
+    let origin = w.place(actor)?;
+    perceived
+        .filter_map(|target| {
+            let p = w.place(target)?;
+            let distance = p.position.distance(origin.position);
+            (target != actor
+                && p.area == origin.area
+                && distance <= REACH
+                && !membership::in_party(w, target)
+                && w.activity(target).is_some_and(|a| a.is_active() && !a.destroy_pending)
+                && w.creature(target).is_some_and(|c| c.concealment.stealth_mode == 0)
+                && !w.creature_dead(target)
+                && combat::hostile_to(w, target, actor))
+            .then_some((target, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
+/// Choose the first offensive talent or spell on the companion's current bar. Never accept
+/// arbitrary actions or grant new abilities, spend inventory or change the host's targeting mode.
+fn quick_ability(w: &Rules, data: &dyn Data, actor: u32) -> Option<(i32, i32)> {
+    let bar = w.interface().quickbars.get(&actor)?;
+    bar.slots.iter().find_map(|(&(page, slot), item)| {
+        let id = item.ability;
+        (page == bar.current
+            && !item.is_item()
+            && id > 0
+            && w.abilities(actor).is_some_and(|abilities| abilities.holds(id))
+            && matches!(abi_base::ability_type(data, id), Some(1 | 2))
+            && abi_base::target_type(data, id).is_some_and(|mask| mask & ability::TARGET_HOSTILE != 0)
+            && abi_base::process_with_event(data, id) == 0)
+            .then_some((slot, id))
+    })
+}
+
+fn act(game: &mut Game<'_>, actor: u32, skill: bool) -> &'static str {
+    let flags = effects_flags(game.world, game.tables, actor);
+    if flags & FLAG_DISABLE_INPUT != 0 || (!skill && flags & FLAG_DISABLE_COMBAT != 0) {
+        return "Cannot act right now";
+    }
+    let Some(target) = nearest_enemy(game.world, actor) else {
+        return "No enemy detected within 25 m";
+    };
+    if !skill {
+        GuestControlled::attack(game, actor, target);
+        return "Attacking nearest enemy";
+    }
+    let Some((slot, id)) = quick_ability(game.world, game.tables, actor) else {
+        return "No offensive ability on this quickbar";
+    };
+    let mask = abi_base::target_type(game.tables, id).unwrap_or_default();
+    if !ability::target_valid(game.world, actor, target, mask) || quickbar::quickslot_usable(game, actor, slot).is_err()
+    {
+        return "Ability unavailable";
+    }
+    match explore_actions::use_ability(game, id, actor, OBJECT_INVALID, target, None) {
+        explore_actions::AbilityOrder::Queued => "Ability queued",
+        _ => "Ability unavailable",
+    }
+}
+
+fn moves(w: &Rules, actor: u32) -> impl Iterator<Item = &CommandData> {
+    w.orders(actor)
+        .into_iter()
+        .flat_map(|o| o.current.iter().chain(&o.commands))
+        .filter(|c| c.kind == MOVE_TO_LOCATION && !c.is_static)
+}
+
+fn stop(world: &mut World, seat: &mut Seat) {
+    let Some(walk) = seat.walk.take() else { return };
+    // A local click can retarget an order in place. Check both the serial and destination.
+    if moves(rules::rules(world), seat.actor)
+        .any(|c| c.player_issued && c.id == walk.id && c.vectors.first() == Some(&walk.goal))
+    {
+        rules::with_tables(world, |game| GuestControlled::stop_walk(game, seat.actor, walk.id));
+    }
+}
+
+fn steer(game: &mut Game<'_>, actor: u32, direction: Vec2, now: i64) -> Option<Walk> {
+    if effects_flags(game.world, game.tables, actor) & (FLAG_DISABLE_INPUT | FLAG_MOVEMENT_DISABLED) != 0 {
+        return None;
+    }
+    let at = game.world.place(actor)?;
+    let goal = (at.position.glam() + (direction * WALK_AHEAD).extend(0.0)).core();
+    let spot = Location {
+        area: at.area,
+        position: goal,
+        facing: 0.0,
+        orientation: None,
+    };
+    let run = game.world.party_state().run;
+    follow::issue_move(game, actor, spot, run, true, 0);
+    moves(game.world, actor)
+        .find(|c| c.player_issued && c.vectors.first() == Some(&goal))
+        .map(|c| Walk {
+            id: c.id,
+            goal,
+            direction,
+            sent_ms: now,
+        })
+}
+
+fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
+    let now = rules::rules(world).world_ms();
+    let direction = input.direction.try_normalize();
+    if direction.is_none() {
+        seat.wait_for_neutral = false;
+        stop(world, seat);
+    }
+    if input.attack || input.ability {
+        stop(world, seat);
+        seat.wait_for_neutral = direction.is_some();
+        let result =
+            rules::with_game(world, |f| act(&mut f.game, seat.actor, input.ability)).unwrap_or("Waiting for the game");
+        seat.notice = Some((result, now + 1400));
+    } else if let Some(direction) = direction
+        && !seat.wait_for_neutral
+        && seat
+            .walk
+            .is_none_or(|walk| now - walk.sent_ms >= RETARGET_MS || walk.direction.dot(direction) < 0.98)
+    {
+        seat.walk = rules::with_tables(world, |game| steer(game, seat.actor, direction, now));
+    }
+}
+
+fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
+    let w = rules::rules(world);
+    let actor = seat.actor;
+    let talks = world.get_resource::<Talks>();
+    let name = w
+        .get(actor)
+        .map(|o| {
+            o.name
+                .text
+                .clone()
+                .or_else(|| talks?.string(o.name.strref? as u32))
+                .unwrap_or_else(|| o.tag.clone())
+        })
+        .unwrap_or_default();
+    let ability = world
+        .get_resource::<crate::world::level::Install>()
+        .and_then(|install| {
+            let data = crate::scripting::install_data::InstallData::new(&install.0, talks);
+            let (_, id) = quick_ability(w, &data, actor)?;
+            let label = abi_base::name_str_ref(&data, id);
+            Some(
+                talks
+                    .and_then(|t| t.string(label as u32))
+                    .unwrap_or_else(|| format!("Ability {id}")),
+            )
+        })
+        .unwrap_or_default();
+    let status = if paused {
+        "Waiting for the host to resume"
+    } else {
+        seat.notice
+            .filter(|&(_, end)| w.world_ms() < end)
+            .map_or("", |(msg, _)| msg)
+    };
+    GuestView {
+        actor: Some(actor),
+        name,
+        hp: w.property(actor, HEALTH, PropertyValue::Current),
+        max_hp: w.property(actor, HEALTH, PropertyValue::Total),
+        position: w.place(actor).map_or(Vec3::ZERO, |p| to_bevy(p.position.glam())),
+        ability,
+        status,
+        paused,
+    }
+}
+
+fn release(world: &mut World, mut seat: Seat, cancel_walk: bool) {
+    if cancel_walk && rules::rules(world).entity_of(seat.actor) == Some(seat.entity) {
+        stop(world, &mut seat);
+    }
+    if let Ok(mut entity) = world.get_entity_mut(seat.entity) {
+        entity.remove::<GuestControlled>();
+    }
+}
+
+/// Runs after host input and before the world pass, including during loads and disconnects.
+pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
+    let mut previous = world.remove_resource::<Seat>();
+    let waiting = |status| GuestView {
+        status,
+        paused: true,
+        ..Default::default()
+    };
+    let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
+    let loading = !rules::has_rules(world)
+        || world.contains_resource::<ActiveLoad>()
+        || world.get_resource::<LoadTracker>().is_some_and(LoadTracker::is_pending)
+        || world.get_resource::<LoadScreen>().is_some_and(LoadScreen::shown)
+        || rules::rules(world).game_mode_controller().has_loading_request()
+        || rules::rules(world).game_mode_controller().mode() == GameMode::Loading;
+    if loading || input.is_none() || previous.as_ref().is_some_and(|s| s.generation != generation) {
+        if let Some(seat) = previous.take() {
+            let cancel = !loading && seat.generation == generation;
+            release(world, seat, cancel);
+        }
+        return waiting(if input.is_none() {
+            "Disconnected"
+        } else {
+            "Waiting for the area"
+        });
+    }
+    let input = input.unwrap_or_default();
+    let w = rules::rules(world);
+    let paused = w.paused()
+        || w.world_held()
+        || !w.game_mode_controller().mode().is_explore_or_combat()
+        || w.game_mode_controller()
+            .requests()
+            .iter()
+            .any(|r| !r.mode.is_explore_or_combat())
+        || world.get_resource::<Dialogue>().is_some_and(Dialogue::is_playing)
+        || world.get_resource::<Cutscenes>().is_some_and(|c| c.playing.is_some());
+    let area = selection::get_controlled_creature_area(w);
+    let old = previous.as_ref().map(|s| s.actor);
+    let next = area.and_then(|a| {
+        let id = choose(w, a, old, input.cycle && !paused)?;
+        Some((id, w.entity_of(id)?, a))
+    });
+    let changed = previous
+        .as_ref()
+        .is_some_and(|s| Some((s.actor, s.entity, s.area)) != next);
+    if changed && let Some(s) = previous.take() {
+        release(world, s, true);
+    }
+    let Some((actor, entity, area)) = next else {
+        return waiting("Waiting for a living companion outside the host selection");
+    };
+    let mut seat = if let Some(previous) = previous {
+        previous
+    } else {
+        if paused {
+            return waiting("Waiting for the host to resume");
+        }
+        world.entity_mut(entity).insert(GuestControlled);
+        // The old follower may still be walking to a formation slot. Preserve other scripted orders.
+        let following = moves(rules::rules(world), actor)
+            .find(|c| !c.player_issued && c.flag(FLAG_FOLLOW))
+            .map(|c| c.id);
+        if let Some(id) = following {
+            rules::with_tables(world, |game| GuestControlled::stop_walk(game, actor, id));
+        }
+        Seat {
+            actor,
+            entity,
+            area,
+            generation,
+            walk: None,
+            wait_for_neutral: false,
+            notice: None,
+        }
+    };
+    if paused {
+        stop(world, &mut seat);
+        seat.notice = None;
+    } else if !changed {
+        update(world, &mut seat, input);
+    }
+    let result = view(world, &seat, paused);
+    world.insert_resource(seat);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paragon_core::{math::Vec3 as Position, world::state::object::ObjectType};
+
+    fn party() -> (Rules, u32, u32, u32) {
+        let mut w = Rules::default();
+        let hero = w.hero();
+        let area = w.add(ObjectType::Area, "area", "", w.module(), Position::ZERO);
+        w.put_in_area(hero, area);
+        w.store_property(hero, HEALTH, PropertyValue::Current, 20.0);
+        let [a, b] = ["A", "B"].map(|tag| {
+            let id = w.add(ObjectType::Creature, tag, "", area, Position::new(1.0, 2.0, 3.0));
+            w.store_property(id, HEALTH, PropertyValue::Current, 15.0);
+            membership::set_follower_state(&mut w, id, membership::ACTIVE);
+            id
+        });
+        (w, hero, a, b)
+    }
+
+    fn tick(w: &mut Rules) -> GuestView {
+        drive(w.ecs_mut(), Some(GuestInput::default()))
+    }
+
+    #[test]
+    fn guest_cycles_and_yields_to_host_without_changing_party_or_selection() {
+        let (mut w, hero, a, b) = party();
+        let first = tick(&mut w);
+        assert_eq!(first.actor, Some(a));
+        assert_eq!(first.position, Vec3::new(1.0, 3.0, -2.0));
+        assert_eq!(first.hp, 15.0);
+        assert!(GuestControlled::owns(&w, a));
+        assert_eq!(guest_focus(&w), Some(w.place(a).unwrap().position));
+        let cycle = GuestInput {
+            cycle: true,
+            ..Default::default()
+        };
+        assert_eq!(drive(w.ecs_mut(), Some(cycle)).actor, Some(b));
+        assert!(!GuestControlled::owns(&w, a));
+        assert!(GuestControlled::owns(&w, b));
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
+        selection::set_selection(&mut w, b, false);
+        assert_eq!(tick(&mut w).actor, Some(a));
+        assert_eq!(w.party_state().selection.ids(), &[b]);
+        selection::set_selection_list(&mut w, &[b, a], true);
+        assert!(tick(&mut w).actor.is_none());
+        assert!(guest_focus(&w).is_none());
+        assert_eq!(w.party_state().selection.ids(), &[b, a]);
+        assert_eq!(membership::members(&w), [hero, a, b]);
+    }
+
+    #[test]
+    fn no_dead_inactive_removed_or_other_area_companions() {
+        let (mut w, _, a, b) = party();
+        w.store_property(a, HEALTH, PropertyValue::Current, 0.0);
+        assert_eq!(tick(&mut w).actor, Some(b));
+        w.creature_mut(b).unwrap().control.controllable = false;
+        assert!(tick(&mut w).actor.is_none());
+        w.creature_mut(b).unwrap().control.controllable = true;
+        let area = w.place(b).unwrap().area;
+        w.place_mut(b).unwrap().area = OBJECT_INVALID;
+        assert!(tick(&mut w).actor.is_none());
+        w.place_mut(b).unwrap().area = area;
+        membership::set_follower_state(&mut w, b, membership::AVAILABLE);
+        assert!(tick(&mut w).actor.is_none());
+    }
+
+    #[test]
+    fn movement_uses_a_bounded_player_order_and_stops_on_release_or_disconnect() {
+        let (mut w, hero, a, _) = party();
+        let movement = GuestInput {
+            direction: Vec2::new(300.0, 400.0),
+            ..Default::default()
+        };
+        drive(w.ecs_mut(), Some(movement));
+        let walk = moves(&w, a).next().unwrap();
+        assert!(walk.player_issued);
+        assert!(walk.vectors[0].distance(Position::new(2.5, 4.0, 3.0)) < 0.001);
+        assert!(moves(&w, hero).next().is_none());
+        tick(&mut w);
+        assert!(moves(&w, a).next().is_none());
+        drive(w.ecs_mut(), Some(movement));
+        drive(w.ecs_mut(), None);
+        assert!(!GuestControlled::owns(&w, a));
+        assert!(moves(&w, a).next().is_none());
+        assert!(w.party_state().membership.record(a).unwrap().follows_leader);
+        assert!(w.creature(a).unwrap().tactics.as_ref().unwrap().party_ai());
+    }
+
+    #[test]
+    fn dialogue_pause_and_reload_do_not_replay_guest_input() {
+        let (mut w, _, a, _) = party();
+        let input = GuestInput {
+            direction: Vec2::X,
+            cycle: true,
+            attack: true,
+            ..Default::default()
+        };
+        assert_eq!(tick(&mut w).actor, Some(a));
+        w.game_mode_controller_mut().set_mode_for_test(GameMode::Dialog);
+        let paused = drive(w.ecs_mut(), Some(input));
+        assert_eq!(paused.actor, Some(a));
+        assert!(guest_focus(&w).is_none());
+        assert!(paused.paused);
+        assert!(w.orders(a).unwrap().commands.is_empty());
+        w.game_mode_controller_mut().set_mode_for_test(GameMode::Explore);
+        w.set_paused(true, true);
+        assert!(drive(w.ecs_mut(), Some(input)).paused);
+        w.set_paused(false, true);
+        assert!(!tick(&mut w).paused);
+        assert!(w.orders(a).unwrap().commands.is_empty());
+        w.ecs_mut().insert_resource(rules::RulesReplaced(1));
+        assert!(drive(w.ecs_mut(), Some(input)).actor.is_none());
+        assert!(!GuestControlled::owns(&w, a));
+        assert_eq!(tick(&mut w).actor, Some(a));
+        w.game_mode_controller_mut().set_mode_for_test(GameMode::Loading);
+        assert!(drive(w.ecs_mut(), Some(input)).actor.is_none());
+        assert!(!GuestControlled::owns(&w, a));
+    }
+
+    #[test]
+    fn attack_targets_only_a_living_perceived_enemy_in_reach_and_leaves_host_orders_alone() {
+        let (mut w, hero, actor, friend) = party();
+        let area = w.place(actor).unwrap().area;
+        let [near, far, outside] = [3.0, 7.0, 30.0].map(|x| {
+            let id = w.add(ObjectType::Creature, "enemy", "", area, Position::new(x, 2.0, 3.0));
+            w.store_property(id, HEALTH, PropertyValue::Current, 15.0);
+            w.set_group_id(id, 1);
+            id
+        });
+        w.set_group_hostility(0, 1, 1);
+        assert_eq!(nearest_enemy(&w, actor), None);
+        let seen = [friend, outside, far, near];
+        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), Some(near));
+        w.store_property(near, HEALTH, PropertyValue::Current, 0.0);
+        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), Some(far));
+        w.creature_mut(far).unwrap().concealment.stealth_mode = 1;
+        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), None);
+        w.creature_mut(far).unwrap().concealment.stealth_mode = 0;
+        tick(&mut w);
+        rules::with_tables(w.ecs_mut(), |game| GuestControlled::attack(game, actor, far));
+        assert_eq!(w.creature(actor).unwrap().combat.attack_target(), Some(far));
+        let order = w.orders(actor).unwrap().commands.front().unwrap();
+        assert_eq!(order.kind, paragon_core::game::commands::ATTACK);
+        assert_eq!(order.objects, [far]);
+        assert!(order.player_issued);
+        assert!(w.orders(hero).unwrap().commands.is_empty());
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
+    }
+}

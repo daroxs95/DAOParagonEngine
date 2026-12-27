@@ -253,6 +253,8 @@ fn apply_bands(In(update): In<LodUpdate>, world: &mut World, mut classifier: Loc
     // else).
     let mut gather = |w: &paragon_core::world::World, eye: paragon_core::math::Vec3| -> Vec<Candidate> {
         let mut list = Vec::new();
+        #[cfg(feature = "coop")]
+        let guest = crate::coop::party::guest_focus(w);
         // A placeable with no model drawn is not in the list (it is scene-controlled as its model loads), nor is an
         // inactive object, so the pass gives it no band and no AI level change while it is inactive.
         for (id, entity) in w.ecs().resource::<Objects>().iter() {
@@ -284,9 +286,16 @@ fn apply_bands(In(update): In<LodUpdate>, world: &mut World, mut classifier: Loc
                 _ => 0.0,
             };
             let door = paragon_core::world::objects::door::is_door(w, &paragon_core::game::NO_TABLES, id);
+            let distance = paragon_core::game::performing::band_distance(w, id, eye, position, size, door);
+            #[cfg(feature = "coop")]
+            let distance = guest.map_or(distance, |focus| {
+                distance.min(paragon_core::game::performing::band_distance(
+                    w, id, focus, position, size, door,
+                ))
+            });
             list.push(Candidate {
                 id,
-                distance: paragon_core::game::performing::band_distance(w, id, eye, position, size, door),
+                distance,
                 class: usize::try_from(model.lod_class).unwrap_or(0),
             });
         }

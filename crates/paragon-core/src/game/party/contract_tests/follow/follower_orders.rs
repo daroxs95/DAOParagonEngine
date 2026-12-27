@@ -9,6 +9,31 @@ const FOLLOW_REMOVED_COMMAND: u64 = 20;
 /// Fixture: far enough behind the leader to be out of any perception range.
 const FAR_BEHIND: Vec3 = Vec3::new(0.0, -80.0, 0.0);
 
+#[cfg(feature = "coop")]
+#[test]
+fn coop_guest_ownership_suspends_auto_follow_and_tactics_without_changing_saved_switches() {
+    use crate::game::party::GuestControlled;
+    use crate::scripting::{commands::names::IS_PARTY_AI_ENABLED, value::Value};
+
+    let (mut w, followers) = party(2, BEHIND);
+    let (guest, ally) = (followers[0], followers[1]);
+    let hero = w.hero();
+    let entity = w.entity_of(guest).unwrap();
+    let ai = |w: &mut World| crate::test_support::call(w, hero, IS_PARTY_AI_ENABLED, &[Value::Object(guest)]);
+    assert_eq!(ai(&mut w), [Value::Int(1)]);
+    w.ecs_mut().entity_mut(entity).insert(GuestControlled);
+    follow_update(&mut commands(&mut w).game);
+    assert!(goal(&w, guest).is_none());
+    assert!(goal(&w, ally).is_some());
+    assert_eq!(ai(&mut w), [Value::Int(0)]);
+    assert!(w.creature(guest).unwrap().tactics.as_ref().unwrap().party_ai());
+    assert!(w.party_state().membership.record(guest).unwrap().follows_leader);
+    w.ecs_mut().entity_mut(entity).remove::<GuestControlled>();
+    follow_update(&mut commands(&mut w).game);
+    assert!(goal(&w, guest).is_some());
+    assert_eq!(ai(&mut w), [Value::Int(1)]);
+}
+
 /// A follower far behind a perceiving leader, playing an animation, with a static wait numbered `number` queued behind
 /// it; the kinds of its queue after one plan.
 fn queue_after_a_plan_with_a_static_wait_numbered(number: u64) -> Vec<i32> {

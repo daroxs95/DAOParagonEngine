@@ -150,6 +150,8 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
         add_start_marks(&mut app);
     }
     viewer::add_screenshot_system(&mut app);
+    #[cfg(feature = "coop")]
+    crate::coop::install(&mut app)?;
     Ok(app)
 }
 

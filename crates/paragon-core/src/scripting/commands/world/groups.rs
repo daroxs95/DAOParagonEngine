@@ -23,6 +23,21 @@ impl Functions<'_> {
         let o = m.pop_object()?;
         let controlled = selection::selection(self.game.world).contains(&o)
             && !crate::ai::tactics::controlled::override_is_controlled(self.game.world, m.caller, o);
+        // The guest gets the same combat-round handling as a manually controlled creature.
+        // Do not change the answer to plot scripts asking which character the host controls.
+        #[cfg(feature = "coop")]
+        let controlled = controlled
+            || (o == m.caller
+                && crate::game::party::GuestControlled::owns(self.game.world, o)
+                && self
+                    .game
+                    .world
+                    .script_state(o)
+                    .and_then(|s| s.current_event_ref())
+                    .is_some_and(|e| {
+                        e.kind == crate::game::commands::COMMAND_COMPLETE
+                            && e.data.ints().get(1).copied() != Some(crate::game::commands::PATH_ACTION_REQUIRED)
+                    }));
         m.push(Value::Int(controlled.into()));
         Ok(())
     }

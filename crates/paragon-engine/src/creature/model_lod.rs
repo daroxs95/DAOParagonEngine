@@ -169,16 +169,24 @@ fn show_lod(
         *last_lod_mode = Some(lod_mode);
     }
     let cutscene = mode.is_some_and(|m| *m.get() == paragon_core::gui::GameMode::Cutscene);
+    let to_world = |origin: paragon_core::math::Vec3| {
+        let game_pos = Vec3::from_array(origin.to_array());
+        frame.roots.single().ok().map_or_else(
+            || crate::coords::to_bevy(game_pos),
+            |root| root.transform_point(game_pos),
+        )
+    };
     let viewer_world = layout_origin
         .and_then(|o| o.0)
-        .map(|origin| {
-            let game_pos = Vec3::from_array(origin.to_array());
-            frame.roots.single().ok().map_or_else(
-                || crate::coords::to_bevy(game_pos),
-                |root| root.transform_point(game_pos),
-            )
-        })
+        .map(to_world)
         .or_else(|| frame.cameras.iter().next().map(GlobalTransform::translation));
+    #[cfg(feature = "coop")]
+    let guest_world = frame
+        .guest
+        .single()
+        .ok()
+        .filter(|_| !cutscene)
+        .map(|p| to_world(p.position));
 
     let mut swapped = Vec::new();
     for (of, mut lods, figure_at) in &mut frame.figures {
@@ -220,7 +228,10 @@ fn show_lod(
                         .or_else(|| draw_entry.and_then(|(_, at, _)| at))
                         .map(GlobalTransform::translation);
                     if let (Some(viewer), Some(pos)) = (viewer_world, figure_world) {
-                        let scaled_distance = pos.distance(viewer) / mult;
+                        let distance = pos.distance(viewer);
+                        #[cfg(feature = "coop")]
+                        let distance = guest_world.map_or(distance, |guest| distance.min(pos.distance(guest)));
+                        let scaled_distance = distance / mult;
                         let prev = if mode_changed { None } else { lods.visual_band };
                         let vband = band_of(scaled_distance, prev, cutscene);
                         lods.visual_band = Some(vband);
@@ -315,6 +326,13 @@ struct LodFrame<'w, 's> {
     visibility: Query<'w, 's, (&'static mut Visibility, Option<&'static NodeHidden>)>,
     roots: Query<'w, 's, &'static GlobalTransform, With<crate::world::level::LevelRoot>>,
     cameras: Query<'w, 's, &'static GlobalTransform, With<crate::render::render_path::PathCamera>>,
+    #[cfg(feature = "coop")]
+    guest: Query<
+        'w,
+        's,
+        &'static paragon_core::world::state::object::place::Place,
+        With<paragon_core::game::party::GuestControlled>,
+    >,
 }
 
 #[cfg(test)]

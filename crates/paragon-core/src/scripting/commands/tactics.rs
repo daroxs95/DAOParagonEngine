@@ -32,6 +32,12 @@ impl Functions<'_> {
     pub(crate) fn get_num_tactics(&self, m: &mut Machine) -> Result<(), String> {
         let creature = m.pop_object()?;
         let count = PartyTactics::of(self.game.world, creature).map_or(0, PartyTactics::rows_for_scripts);
+        #[cfg(feature = "coop")]
+        let count = if crate::game::party::GuestControlled::owns(self.game.world, creature) {
+            0
+        } else {
+            count
+        };
         m.push(Value::Int(count as i32));
         Ok(())
     }
@@ -54,6 +60,8 @@ impl Functions<'_> {
     pub(crate) fn is_party_ai_enabled(&self, m: &mut Machine) -> Result<(), String> {
         let creature = m.pop_object()?;
         let on = PartyTactics::of(self.game.world, creature).is_some_and(PartyTactics::party_ai);
+        #[cfg(feature = "coop")]
+        let on = on && !crate::game::party::GuestControlled::owns(self.game.world, creature);
         m.push(Value::Int(on.into()));
         Ok(())
     }

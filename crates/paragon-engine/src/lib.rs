@@ -8,6 +8,8 @@
 pub mod audio;
 pub mod camera;
 pub mod conversation;
+#[cfg(feature = "coop")]
+pub(crate) mod coop;
 pub mod coords;
 pub mod creature;
 pub mod frame;
