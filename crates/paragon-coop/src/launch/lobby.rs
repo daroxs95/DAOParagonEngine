@@ -1,0 +1,436 @@
+//! Public lobbies advertise only a temporary endpoint. The game and its own
+//! launcher use a separate authenticated loopback channel for host decisions.
+use super::{err, slots};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+#[cfg(feature = "internet")]
+use std::time::Instant;
+
+pub fn room_name(id: &str) -> Option<String> {
+    if id.len() != 44
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return None;
+    }
+    const NAMES: [&str; 16] = [
+        "Raven", "Falcon", "Bear", "Griffon", "Wolf", "Heron", "Lynx", "Stag", "Otter", "Hawk", "Hound", "Owl", "Fox",
+        "Badger", "Drake", "Lion",
+    ];
+    // A readable label for this session, independent of the player's account or save.
+    let number = id
+        .bytes()
+        .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(u32::from(b)));
+    Some(format!("{} {:04}", NAMES[number as usize % 16], (number / 16) % 10000))
+}
+
+#[derive(Clone, Debug)]
+pub struct Campaign {
+    pub label: String,
+    pub index: usize,
+    pub fingerprint: String,
+}
+
+pub fn campaigns() -> io::Result<Vec<Campaign>> {
+    let root = paragon_assets::profile_folder().ok_or_else(|| err("Missing game profile"))?;
+    Ok(slots(&root)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| describe(index, &slot))
+        .collect())
+}
+fn describe(index: usize, slot: &super::Slot) -> Campaign {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    slot.name.hash(&mut hash);
+    slot.modified.hash(&mut hash);
+    let (hero, save) = slot.name.split_once('/').unwrap_or(("", &slot.name));
+    let short = save
+        .replace("QuickSave_", "Quick ")
+        .replace("AutoSave_", "Auto ")
+        .replace("Slot_", "Save ");
+    Campaign {
+        label: format!("{}  {}", hero.chars().take(10).collect::<String>(), short),
+        index,
+        fingerprint: format!("{:016x}", hash.finish()),
+    }
+}
+
+pub(super) fn quiet(game: &mut Command) {
+    game.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        game.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, the game opens its own graphical window.
+    }
+}
+
+pub(super) fn signal(text: &str) -> io::Result<()> {
+    let mut pipe = io::stdout().lock();
+    writeln!(pipe, "{text}")?;
+    pipe.flush()
+}
+
+// The game never blocks on a lobby request. A channel dies with its Hosting
+// resource (including returning to the main menu without closing the process).
+#[derive(Default)]
+struct State {
+    request: u64,
+    displayed: bool,
+    answer: u8,
+    occupied: bool,
+    online: Option<bool>,
+    closed: bool,
+}
+pub struct Room {
+    pub name: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl Room {
+    pub fn from_launcher() -> Option<Self> {
+        let spec = std::env::var("PARAGON_LOBBY_CHANNEL").ok()?;
+        let (port, rest) = spec.split_once(':')?;
+        let (key, id) = rest.split_once(':')?;
+        let port = port.parse::<u16>().ok().filter(|&p| p >= 1024)?;
+        let name = room_name(id)?;
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let key = key.to_owned();
+        let state = Arc::new(Mutex::new(State::default()));
+        let link = state.clone();
+        std::thread::spawn(move || {
+            let _ = exchange(port, &key, &link);
+            link.lock().unwrap().closed = true;
+        });
+        Some(Self { name, state })
+    }
+    pub fn update(&self, occupied: bool, accept: bool, decline: bool) -> String {
+        let mut state = self.state.lock().unwrap();
+        state.occupied = occupied;
+        if state.closed {
+            return "Lobby closed".into();
+        }
+        if state.request != 0 && !occupied {
+            if state.displayed && state.answer == 0 {
+                state.answer = if decline {
+                    2
+                } else if accept {
+                    1
+                } else {
+                    0
+                };
+            }
+            state.displayed = true;
+            return match state.answer {
+                1 => "Joining...".into(),
+                2 => "Request declined".into(),
+                _ => format!("Join {}?  Ctrl+Y Yes  Ctrl+N No", state.request as u16),
+            };
+        }
+        let prefix = match state.online {
+            Some(true) => "Lobby",
+            Some(false) => "LAN",
+            None => "Opening",
+        };
+        format!("{prefix}  {}", self.name)
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().closed = true;
+    }
+}
+
+fn channel_timeouts(stream: &TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_nodelay(true)
+}
+
+fn exchange(port: u16, key: &str, state: &Mutex<State>) -> io::Result<()> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    channel_timeouts(&stream)?;
+    stream.write_all(key.as_bytes())?;
+    loop {
+        let mut message = [0u8; 9];
+        stream.read_exact(&mut message)?;
+        let request = u64::from_be_bytes(message[..8].try_into().unwrap());
+        let reply = {
+            let mut s = state.lock().unwrap();
+            if s.closed {
+                return Ok(());
+            }
+            s.online = Some(message[8] != 0);
+            if s.request != request {
+                s.request = request;
+                s.answer = 0;
+                s.displayed = false;
+            }
+            [s.answer, u8::from(s.occupied)]
+        };
+        stream.write_all(&reply)?;
+    }
+}
+
+#[cfg(feature = "internet")]
+pub(super) fn join_command(mode: &str, id: Option<String>) -> io::Result<()> {
+    use super::{discovery, internet::Session};
+    if mode == "--lobbies" && id.is_none() {
+        let rooms = discovery::browse()?;
+        signal(if discovery::browser_online() { "INTERNET" } else { "LAN" })?;
+        for id in rooms.into_iter().filter(|id| room_name(id).is_some()).take(128) {
+            signal(&format!("ROOM {id}"))?;
+        }
+        return signal("DONE");
+    }
+    let id = id
+        .filter(|id| mode == "--request" && room_name(id).is_some())
+        .ok_or_else(|| err("Invalid room"))?;
+    let profile = paragon_assets::profile_folder().ok_or_else(|| err("Missing profile"))?;
+    let show = |number| {
+        let _ = signal(&format!("REQUEST {number}"));
+    };
+    let (_session, invite, port) = match discovery::lan_address(&id) {
+        Some(ip) => Session::request_lan(&id, ip, show)?,
+        None => Session::request(&id, show)?,
+    };
+    signal("APPROVED")?;
+    super::run_guest(&invite, &profile, false, Some(port))
+}
+
+#[cfg(feature = "internet")]
+pub(super) fn host_command(index: &str, fingerprint: &str) -> io::Result<()> {
+    use super::{Invite, PORT, base_game, internet::Session, wait_for_game};
+    use std::net::TcpListener;
+    use subtle::ConstantTimeEq;
+
+    let index = index.parse::<usize>().map_err(|_| err("Invalid save"))?;
+    let profile = paragon_assets::profile_folder().ok_or_else(|| err("Missing profile"))?;
+    let saves = slots(&profile)?;
+    let slot = saves
+        .get(index)
+        .filter(|s| fingerprint == describe(index, s).fingerprint)
+        .ok_or_else(|| err("Saves changed. Select again."))?;
+    let local = Ipv4Addr::LOCALHOST;
+    drop(TcpListener::bind((local, PORT))?);
+    let listener = TcpListener::bind((local, 0))?;
+    listener.set_nonblocking(true)?;
+    let channel_key = Invite::new(local)?.key;
+    let invite = Invite::new(local)?;
+    let pending = Arc::new(Mutex::new(None));
+    let approve = approver(pending.clone());
+    let (session, id) = Session::lobby(&invite, approve)?;
+    let mut game = base_game()?;
+    quiet(&mut game);
+    game.env("PARAGON_LOAD", &slot.name)
+        .env("PARAGON_COOP_HOST", invite.code())
+        .env_remove("PARAGON_LOBBY_PORT")
+        .env(
+            "PARAGON_LOBBY_CHANNEL",
+            format!("{}:{channel_key}:{id}", listener.local_addr()?.port()),
+        );
+    signal("OPENING")?;
+    let mut child = game.spawn()?;
+    signal("READY")?;
+    wait_for_game(&mut child, (local, PORT).into())?;
+    let start = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(180) {
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                let mut key = [0u8; 64];
+                if stream.read_exact(&mut key).is_err() || !bool::from(key.ct_eq(channel_key.as_bytes())) {
+                    continue;
+                }
+                channel_timeouts(&stream)?;
+                let listing = super::discovery::Listing::start(&id, session.online_ready())?;
+                let result = serve_game(&mut stream, listing, pending.clone());
+                if let Some((_, tx)) = pending.lock().unwrap().take() {
+                    let _ = tx.send(false);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(feature = "internet")]
+type Approval = Arc<Mutex<Option<(u64, std::sync::mpsc::SyncSender<bool>)>>>;
+
+#[cfg(feature = "internet")]
+fn approver(pending: Approval) -> Arc<dyn Fn(u16) -> bool + Send + Sync> {
+    Arc::new(move |number| {
+        let mut bytes = [0u8; 8];
+        if getrandom::fill(&mut bytes).is_err() {
+            return false;
+        }
+        bytes[6..].copy_from_slice(&number.to_be_bytes());
+        let request = u64::from_be_bytes(bytes);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut slot = pending.lock().unwrap();
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some((request, tx));
+        }
+        let accepted = rx.recv_timeout(Duration::from_secs(40)).unwrap_or(false);
+        let mut slot = pending.lock().unwrap();
+        if slot.as_ref().is_some_and(|p| p.0 == request) {
+            *slot = None;
+        }
+        accepted
+    })
+}
+
+#[cfg(feature = "internet")]
+fn serve_game(stream: &mut TcpStream, listing: super::discovery::Listing, pending: Approval) -> io::Result<()> {
+    let mut opening = None;
+    loop {
+        let request = pending.lock().unwrap().as_ref().map_or(0, |p| p.0);
+        let mut msg = [0u8; 9];
+        msg[..8].copy_from_slice(&request.to_be_bytes());
+        msg[8] = u8::from(listing.online());
+        stream.write_all(&msg)?;
+        let mut reply = [0u8; 2];
+        if stream.read_exact(&mut reply).is_err() {
+            return Ok(());
+        }
+        let full = reply[1] != 0;
+        if full {
+            opening = None;
+        }
+        if request != 0 && (reply[0] != 0 || full) {
+            let mut slot = pending.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.0 == request)
+                && let Some((_, tx)) = slot.take()
+            {
+                let yes = !full && reply[0] == 1;
+                if tx.send(yes).is_ok() && yes {
+                    opening = Some(Instant::now());
+                }
+            }
+        }
+        listing.set_open(!full && opening.is_none_or(|t| t.elapsed() > Duration::from_secs(90)));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn label_is_short_and_does_not_render_remote_text() {
+        let one = room_name(&"a".repeat(44)).unwrap();
+        assert!(one.len() <= 12 && one.ends_with(|c: char| c.is_ascii_digit()));
+        assert_ne!(one, room_name(&"b".repeat(44)).unwrap());
+        for invalid in ["", "C:\\", "DAO3:", &"<".repeat(44), &"a".repeat(45)] {
+            assert!(room_name(invalid).is_none());
+        }
+    }
+    #[test]
+    fn occupied_and_no_request_never_authorize_a_guest() {
+        let room = Room {
+            name: "Raven 0012".into(),
+            state: Arc::default(),
+        };
+        room.update(false, true, false);
+        assert_eq!(room.state.lock().unwrap().answer, 0);
+        room.state.lock().unwrap().request = 2345;
+        room.update(true, true, false);
+        assert_eq!(room.state.lock().unwrap().answer, 0);
+        assert!(room.update(false, true, false).contains("2345"));
+        assert_eq!(room.state.lock().unwrap().answer, 0);
+        room.update(false, true, true);
+        assert_eq!(room.state.lock().unwrap().answer, 2);
+    }
+
+    #[cfg(feature = "internet")]
+    #[test]
+    #[ignore = "Registers one ephemeral lobby in the configured online directory, using synthetic data only"]
+    fn directory_and_in_game_approval_round_trip() -> io::Result<()> {
+        use super::super::{Invite, discovery, internet::Session};
+        use crate::{Client, Host};
+        use std::{net::TcpListener, sync::mpsc, thread};
+        let ip = Ipv4Addr::LOCALHOST;
+        let invite = Invite::new(ip)?;
+        let mut payload = b"GFF V4.0PC  SAVEV1.1".to_vec();
+        payload.resize(8192, 42);
+        let host = Host::start(invite.clone(), payload.clone())?;
+        let pending: Approval = Arc::default();
+        let (endpoint, id) = Session::lobby(&invite, approver(pending.clone()))?;
+        assert!(endpoint.online_ready());
+        let listening = TcpListener::bind((ip, 0))?;
+        let port = listening.local_addr()?.port();
+        let listing = discovery::Listing::start(&id, true)?;
+        assert!(listing.online());
+        let room = Room {
+            name: room_name(&id).unwrap(),
+            state: Arc::default(),
+        };
+        let link = room.state.clone();
+        let game = thread::spawn(move || exchange(port, "private", &link));
+        let (mut stream, _) = listening.accept()?;
+        channel_timeouts(&stream)?;
+        let mut key = [0; 7];
+        stream.read_exact(&mut key)?;
+        assert_eq!(&key, b"private");
+        let monitor = thread::spawn(move || serve_game(&mut stream, listing, pending));
+        let visible = || -> io::Result<bool> {
+            let ids = discovery::browse()?;
+            assert!(discovery::browser_online());
+            Ok(ids.contains(&id))
+        };
+        assert!(visible()?);
+        if std::env::var_os("PARAGON_LOBBY_CAPTURE").is_some() {
+            thread::sleep(Duration::from_secs(26));
+        }
+        let (tx, rx) = mpsc::channel();
+        let target = id.clone();
+        let guest = thread::spawn(move || {
+            Session::request(&target, |code| {
+                let _ = tx.send(code);
+            })
+        });
+        let number = rx
+            .recv_timeout(Duration::from_secs(45))
+            .expect("Guest did not reach test lobby");
+        let start = Instant::now();
+        while !room.update(false, false, false).contains(&number.to_string()) {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!host.connected());
+        room.update(false, true, false);
+        let (_guest, auth, local) = guest.join().unwrap()?;
+        let (client, _, save) = Client::open(&auth, ip, local)?;
+        assert_eq!(save, payload);
+        room.update(true, false, false);
+        assert!(!visible()?);
+        drop(client);
+        room.update(false, false, false);
+        for _ in 0..5 {
+            if visible()? {
+                break;
+            }
+        }
+        assert!(visible()?);
+        drop(room);
+        game.join().unwrap()?;
+        let _ = monitor.join().unwrap();
+        assert!(!visible()?);
+        Ok(())
+    }
+}

@@ -344,7 +344,16 @@ pub struct Client {
 
 impl Client {
     pub fn connect(invite: &Invite, local: Ipv4Addr) -> io::Result<(Self, u32, Vec<u8>)> {
-        Self::open(invite, local, PORT)
+        let port = if invite.ip.is_loopback() && local.is_loopback() {
+            std::env::var("PARAGON_LOBBY_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|&p| p >= 1024)
+                .unwrap_or(PORT)
+        } else {
+            PORT
+        };
+        Self::open(invite, local, port)
     }
 
     pub(crate) fn open(invite: &Invite, local: Ipv4Addr, port: u16) -> io::Result<(Self, u32, Vec<u8>)> {

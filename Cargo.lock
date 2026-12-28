@@ -6867,6 +6867,8 @@ dependencies = [
  "getrandom 0.4.3",
  "iroh",
  "paragon-assets",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "subtle",

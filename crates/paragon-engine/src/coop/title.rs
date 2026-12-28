@@ -1,5 +1,5 @@
-//! Multiplayer on the PC title screen. All artwork, fonts and hit areas come
-//! from the installed title movie. Menu clicks can only launch fixed sibling programs.
+//! The native title movie supplies the controls for browsing saves and lobbies.
+//! Only the bundled networking helpers are launched, without a console.
 use bevy::prelude::*;
 use paragon_gui::patch::{self as swf, Op, Placement, Value, do_op, function, join, push};
 use paragon_gui::player::{ExternalValue as Val, Gui};
@@ -19,13 +19,22 @@ const ORIGINAL: [&str; 10] = [
     "CreditsButton",
     "QuitButton",
 ];
-const ROWS: [(&str, &str); 5] = [
-    ("MultiplayerButton", "Multiplayer"),
-    ("CoopHostButton", "Host Game"),
-    ("CoopJoinButton", "Join Game"),
-    ("CoopPairButton", "Test on One PC"),
-    ("CoopBackButton", "Back"),
+// Reuse the game's native controls across all pages. No remote data becomes
+// ActionScript, a variable path or a command name.
+const ROWS: [&str; 11] = [
+    "MultiplayerButton",
+    "Lobby0",
+    "Lobby1",
+    "Lobby2",
+    "Lobby3",
+    "Lobby4",
+    "Lobby5",
+    "Lobby6",
+    "Lobby7",
+    "Lobby8",
+    "Lobby9",
 ];
+const PAGE: usize = 5;
 
 fn root() -> Vec<u8> {
     join(&[push(&[Value::text("_root")]), do_op(Op::GetVariable)])
@@ -46,7 +55,7 @@ pub(crate) fn patch(movie: &[u8]) -> Option<Vec<u8>> {
     let spacing = second.y.checked_sub(first.y)?.max(1);
     let mut placements = Vec::new();
     let mut wire = Vec::new();
-    for (i, &(name, _)) in ROWS.iter().enumerate() {
+    for (i, &name) in ROWS.iter().enumerate() {
         let y = if i == 0 {
             first.y.checked_sub(spacing)?
         } else {
@@ -91,81 +100,457 @@ pub(crate) fn patch(movie: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
+use paragon_coop::launch::lobby::{Campaign, campaigns, room_name};
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Stdio};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Page {
+    #[default]
+    Main,
+    Multiplayer,
+    Saves,
+    ConfirmHost,
+    Browse,
+    ConfirmJoin,
+    Waiting,
+    Error,
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Action {
+enum Task {
+    Search,
     Host,
     Join,
     Pair,
 }
 
-impl Action {
-    fn launcher(self) -> (&'static str, Option<&'static str>) {
-        match self {
-            Self::Host => ("companion-host", None),
-            Self::Join => ("companion-join", None),
-            Self::Pair => ("companion-host", Some("--pair")),
-        }
-    }
+struct Helper {
+    task: Task,
+    child: Child,
+    lines: Mutex<mpsc::Receiver<String>>,
+    started: Instant,
+    committed: bool,
+}
 
-    fn launch(self) -> io::Result<()> {
-        let (stem, arg) = self.launcher();
+impl Helper {
+    fn start(task: Task, args: &[&str]) -> io::Result<Self> {
+        let stem = match task {
+            Task::Search | Task::Join => "companion-join",
+            Task::Pair | Task::Host => "companion-host",
+        };
         let executable = std::env::current_exe()?.with_file_name(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
-        if !executable.is_file() {
-            return Err(io::Error::other("Missing co-op launcher"));
-        }
         let mut command = Command::new(executable);
-        command.args(arg);
         paragon_coop::launch::prepare_title_launcher(&mut command);
-        // The launcher needs an interactive console for the save or private invitation.
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NEW_CONSOLE: u32 = 0x10;
-            command.creation_flags(CREATE_NEW_CONSOLE);
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        command.spawn().map(|_| ())
+        if task == Task::Pair {
+            command.stdout(Stdio::null());
+        }
+        let mut child = command.spawn()?;
+        let out = child.stdout.take();
+        let (tx, rx) = mpsc::sync_channel(144);
+        std::thread::spawn(move || {
+            let Some(out) = out else {
+                return;
+            };
+            for line in BufReader::new(out.take(32768)).lines().take(144).map_while(Result::ok) {
+                if line.len() > 160 || tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            task,
+            child,
+            lines: Mutex::new(rx),
+            started: Instant::now(),
+            committed: task == Task::Pair,
+        })
+    }
+}
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Menu {
-    submenu: bool,
+    page: Page,
     visible: Vec<String>,
-    simulated: bool,
+    simulated: u8,
     leaving: bool,
+    offset: usize,
+    filter: String,
+    saves: Vec<Campaign>,
+    chosen: usize,
+    rooms: Vec<(String, String)>,
+    online: bool,
+    selected: Option<(String, String)>,
+    helper: Option<Helper>,
+    status: String,
+    previous: Vec<String>,
 }
 
 impl Menu {
-    fn show(&mut self, gui: &mut Gui, submenu: bool) {
-        self.submenu = submenu;
-        if submenu {
-            self.visible = ORIGINAL
-                .iter()
-                .map(|name| format!("{PANEL}.{name}._visible"))
-                .filter(|path| gui.get_variable(path) == Val::Bool(true))
-                .collect();
-            for path in &self.visible {
-                gui.set_variable(path, Val::Bool(false));
+    fn rows(&self) -> Vec<String> {
+        let mut rows = vec![String::new(); 10];
+        rows[9] = "Back".into();
+        match self.page {
+            Page::Main => {}
+            Page::Multiplayer => {
+                rows[6] = "Host Game".into();
+                rows[7] = "Find Game".into();
+                rows[8] = "Test on One PC".into();
             }
-        } else {
-            for path in self.visible.drain(..) {
-                gui.set_variable(&path, Val::Bool(true));
+            Page::Browse | Page::Saves => {
+                let browse = self.page == Page::Browse;
+                rows[0] = if browse {
+                    if self.helper.is_some() {
+                        "Finding games...".into()
+                    } else if self.online {
+                        "Open Lobbies".into()
+                    } else {
+                        "Local Network".into()
+                    }
+                } else {
+                    "Choose a Save".into()
+                };
+                rows[1] = if self.filter.is_empty() {
+                    "Type to filter".into()
+                } else {
+                    format!("Search  {}", self.filter)
+                };
+                let items = self.matches();
+                for (i, &item) in items.iter().skip(self.offset).take(PAGE).enumerate() {
+                    let text = if browse {
+                        &self.rooms[item].0
+                    } else {
+                        &self.saves[item].label
+                    };
+                    rows[2 + i] = text.chars().take(22).collect();
+                }
+                if items.is_empty() && self.helper.is_none() {
+                    rows[3] = if !self.filter.is_empty() {
+                        "No matches"
+                    } else if browse {
+                        "No open lobbies"
+                    } else {
+                        "No saves found"
+                    }
+                    .into();
+                }
+                if items.len() > PAGE {
+                    rows[7] = format!("Next  {}/{}", self.offset / PAGE + 1, items.len().div_ceil(PAGE));
+                }
+                rows[8] = if self.filter.is_empty() {
+                    "Refresh"
+                } else {
+                    "Clear search"
+                }
+                .into();
+            }
+            Page::ConfirmHost => {
+                rows[2] = "Host Game".into();
+                rows[3] = self.saves[self.chosen].label.chars().take(22).collect();
+                rows[5] = "Approved guests".into();
+                rows[6] = "receive your save".into();
+                rows[8] = "Open Lobby".into();
+            }
+            Page::ConfirmJoin => {
+                rows[3] = self.selected.as_ref().unwrap().0.clone();
+                rows[5] = "Join only a".into();
+                rows[6] = "trusted host".into();
+                rows[8] = "Request to Join".into();
+            }
+            Page::Waiting => {
+                rows[4] = self.status.clone();
+                if self.status.starts_with("Request ") {
+                    rows[5] = "Match with host".into();
+                }
+                rows[9] = if self.helper.as_ref().is_some_and(|h| h.committed) {
+                    String::new()
+                } else {
+                    "Cancel".into()
+                };
+            }
+            Page::Error => {
+                rows[4] = self.status.clone();
+                rows[8] = "Try Again".into();
             }
         }
-        for (i, (name, label)) in ROWS.iter().enumerate() {
-            let path = format!("{PANEL}.{name}");
-            let visible = (i != 0) == submenu;
-            gui.set_variable(&format!("{path}._visible"), Val::Bool(visible));
-            if visible {
-                gui.invoke(&path, "SetText", &[Val::String((*label).into())]);
+        rows
+    }
+
+    fn matches(&self) -> Vec<usize> {
+        let matches = |label: &str| label.to_ascii_lowercase().contains(&self.filter.to_ascii_lowercase());
+        if self.page == Page::Browse {
+            self.rooms
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches(&r.0))
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            self.saves
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches(&s.label))
+                .map(|(i, _)| i)
+                .collect()
+        }
+    }
+
+    fn render(&mut self, gui: &mut Gui) {
+        let rows = self.rows();
+        let main = self.page == Page::Main;
+        let mut labels = vec![if main { "Multiplayer".to_string() } else { String::new() }];
+        labels.extend(rows.into_iter().map(|s| if main { String::new() } else { s }));
+        if labels == self.previous {
+            return;
+        }
+        for (i, label) in labels.iter().enumerate() {
+            if self.previous.get(i) == Some(label) {
+                continue;
             }
+            let path = format!("{PANEL}.{}", ROWS[i]);
+            gui.set_variable(&format!("{path}._visible"), Val::Bool(!label.is_empty()));
+            if !label.is_empty() {
+                gui.invoke(&path, "SetText", &[Val::String(label.clone())]);
+            }
+        }
+        self.previous = labels;
+    }
+
+    fn open(&mut self, gui: &mut Gui) {
+        self.visible = ORIGINAL
+            .iter()
+            .map(|name| format!("{PANEL}.{name}._visible"))
+            .filter(|path| gui.get_variable(path) == Val::Bool(true))
+            .collect();
+        for path in &self.visible {
+            gui.set_variable(path, Val::Bool(false));
+        }
+        self.page = Page::Multiplayer;
+    }
+
+    fn back(&mut self, gui: &mut Gui) {
+        if self.helper.as_ref().is_some_and(|h| h.committed) {
+            return;
+        }
+        self.helper = None;
+        self.page = match self.page {
+            Page::Multiplayer => {
+                for path in self.visible.drain(..) {
+                    gui.set_variable(&path, Val::Bool(true));
+                }
+                Page::Main
+            }
+            Page::ConfirmJoin => Page::Browse,
+            Page::ConfirmHost => Page::Saves,
+            Page::Waiting | Page::Error if self.selected.is_some() => Page::Browse,
+            _ => Page::Multiplayer,
+        };
+    }
+
+    fn start(&mut self, task: Task, args: &[&str]) {
+        self.helper = None;
+        match Helper::start(task, args) {
+            Ok(helper) => {
+                self.helper = Some(helper);
+                if task != Task::Search {
+                    self.status = if task == Task::Host {
+                        "Opening lobby..."
+                    } else {
+                        "Connecting..."
+                    }
+                    .into();
+                    self.page = Page::Waiting;
+                }
+                if task == Task::Pair {
+                    self.leaving = true;
+                }
+            }
+            Err(_) => self.error("Check game files"),
+        }
+    }
+
+    fn error(&mut self, text: &str) {
+        self.helper = None;
+        self.status = text.into();
+        self.page = Page::Error;
+    }
+
+    fn refresh(&mut self) {
+        self.offset = 0;
+        self.selected = None;
+        if self.page == Page::Browse {
+            self.rooms.clear();
+            self.online = false;
+            self.start(Task::Search, &["--lobbies"]);
+        } else {
+            self.saves = campaigns().unwrap_or_default();
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Some(helper) = self.helper.as_mut() {
+            let task = helper.task;
+            let timeout = if task == Task::Search { 10 } else { 100 };
+            let received = helper.lines.lock().unwrap().try_recv();
+            let line = match received {
+                Ok(line) => line,
+                Err(mpsc::TryRecvError::Empty) if helper.started.elapsed() < Duration::from_secs(timeout) => break,
+                Err(_) => {
+                    self.error(match task {
+                        Task::Search => "Search unavailable",
+                        Task::Host => "Cannot open lobby",
+                        _ => "Unable to join",
+                    });
+                    return;
+                }
+            };
+            match (task, line.as_str()) {
+                (Task::Search, "INTERNET") => self.online = true,
+                (Task::Search, "LAN") => self.online = false,
+                (Task::Search, "DONE") => {
+                    self.rooms.sort_unstable();
+                    self.rooms.dedup();
+                    self.helper = None;
+                    return;
+                }
+                (Task::Search, line) => {
+                    if let Some(id) = line.strip_prefix("ROOM ")
+                        && let Some(label) = room_name(id)
+                        && self.rooms.len() < 128
+                    {
+                        self.rooms.push((label, id.to_owned()));
+                    }
+                }
+                (Task::Join, line) if line.starts_with("REQUEST ") => {
+                    if let Ok(number @ 1000..=9999) = line[8..].parse::<u16>() {
+                        self.status = format!("Request {number}");
+                    }
+                }
+                (Task::Host, "OPENING") | (Task::Join, "APPROVED") => {
+                    helper.committed = true;
+                    self.status = "Loading game...".into();
+                }
+                (Task::Host | Task::Join, "READY") => {
+                    helper.committed = true;
+                    self.leaving = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn press(&mut self, gui: &mut Gui, index: usize, screenshot: bool) {
+        if index == 9 {
+            self.back(gui);
+            return;
+        }
+        match (self.page, index) {
+            (Page::Multiplayer, 6 | 7) => {
+                self.filter.clear();
+                self.page = if index == 6 { Page::Saves } else { Page::Browse };
+                self.refresh();
+            }
+            (Page::Multiplayer, 8) if !screenshot => self.start(Task::Pair, &["--pair"]),
+            (Page::Saves | Page::Browse, 2..=6) if self.helper.is_none() => {
+                let Some(&item) = self.matches().get(self.offset + index - 2) else {
+                    return;
+                };
+                if self.page == Page::Browse {
+                    self.selected = Some(self.rooms[item].clone());
+                    self.page = Page::ConfirmJoin;
+                } else {
+                    self.chosen = item;
+                    self.page = Page::ConfirmHost;
+                }
+            }
+            (Page::Saves | Page::Browse, 7) => {
+                self.offset = if self.offset + PAGE >= self.matches().len() {
+                    0
+                } else {
+                    self.offset + PAGE
+                };
+            }
+            (Page::Saves | Page::Browse, 1 | 8) if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.offset = 0;
+            }
+            (Page::Saves | Page::Browse, 8) => self.refresh(),
+            (Page::ConfirmHost, 8) if !screenshot => {
+                let save = self.saves[self.chosen].clone();
+                self.start(Task::Host, &["--lobby", &save.index.to_string(), &save.fingerprint]);
+            }
+            (Page::ConfirmJoin, 8) if !screenshot => {
+                if let Some((_, id)) = self.selected.clone() {
+                    self.start(Task::Join, &["--request", &id]);
+                }
+            }
+            (Page::Error, 8) => {
+                self.page = if self.selected.is_some() || self.status == "Search unavailable" {
+                    Page::Browse
+                } else {
+                    Page::Saves
+                };
+                self.refresh();
+            }
+            _ => {}
+        }
+    }
+
+    fn keyboard(&mut self, keys: &ButtonInput<KeyCode>) {
+        if !matches!(self.page, Page::Saves | Page::Browse)
+            || keys.any_pressed([
+                KeyCode::ControlLeft,
+                KeyCode::ControlRight,
+                KeyCode::AltLeft,
+                KeyCode::AltRight,
+            ])
+        {
+            return;
+        }
+        for key in keys.get_just_pressed() {
+            if *key == KeyCode::Backspace {
+                self.filter.pop();
+            } else if self.filter.len() < 12 {
+                let key = format!("{key:?}");
+                if let Some(letter) = key.strip_prefix("Key").or_else(|| key.strip_prefix("Digit"))
+                    && letter.len() == 1
+                    && letter.as_bytes()[0].is_ascii_alphanumeric()
+                {
+                    self.filter.push_str(letter);
+                } else if key == "Space" && !self.filter.ends_with(' ') && !self.filter.is_empty() {
+                    self.filter.push(' ');
+                } else {
+                    continue;
+                }
+            }
+            self.offset = 0;
         }
     }
 
     pub(crate) fn update(&mut self, gui: &mut Gui, world: &mut World) {
         if self.leaving
             || world.contains_resource::<super::Hosting>()
-            || gui.get_variable("StartMenu.ms_StartMenuButtons._visible") != Val::Bool(true)
+            || gui.get_variable(&format!("{PANEL}._visible")) != Val::Bool(true)
         {
             return;
         }
@@ -174,72 +559,104 @@ impl Menu {
             return;
         }
         if gui.get_variable(&format!("{primary}.paragonReady")) != Val::Bool(true) {
-            self.visible.clear();
+            *self = Self::default();
             gui.invoke("_root", "paragonWireButtons", &[]);
             gui.set_variable(&format!("{primary}.paragonReady"), Val::Bool(true));
-            self.show(gui, false);
+            self.render(gui);
         }
         let screenshot = crate::settings::Settings::in_world(world).startup.screenshot.is_some();
-        if screenshot
-            && !self.simulated
-            && std::env::var("PARAGON_COOP_TEST_TITLE").as_deref() == Ok("1")
-            && matches!(gui.get_variable("StartMenu.ms_StartMenuButtons.QuitButton._alpha"), Val::Number(v) if v >= 98.0)
-        {
-            self.simulated = true;
-            gui.invoke(primary, "SimulateButtonPush", &[]);
+        if screenshot && let Ok(test) = std::env::var("PARAGON_COOP_TEST_TITLE") {
+            if self.simulated == 0
+                && matches!(test.as_str(), "1" | "browse" | "saves" | "filter")
+                && matches!(gui.get_variable("StartMenu.ms_StartMenuButtons.QuitButton._alpha"), Val::Number(v) if v>=98.0)
+            {
+                self.simulated = 1;
+                gui.invoke(primary, "SimulateButtonPush", &[]);
+            } else if self.simulated == 1 && self.page == Page::Multiplayer && test != "1" {
+                self.simulated = 2;
+                let i = if test == "saves" { 6 } else { 7 };
+                gui.invoke(&format!("{PANEL}.Lobby{i}"), "SimulateButtonPush", &[]);
+            } else if self.simulated == 2 && self.page == Page::Browse && self.helper.is_none() {
+                self.simulated = 3;
+                if test == "filter"
+                    && let Some(room) = self.rooms.first()
+                {
+                    self.filter = room.0[..2].to_ascii_uppercase();
+                }
+                eprintln!(
+                    "NATIVE lobby browser online={} count={} results={}",
+                    self.online,
+                    self.rooms.len(),
+                    self.matches().len()
+                );
+            }
+        }
+        self.poll();
+        if self.leaving {
+            world.write_message(AppExit::Success);
+            return;
+        }
+        let keys = world.get_resource::<ButtonInput<KeyCode>>();
+        if let Some(keys) = keys {
+            self.keyboard(keys);
         }
         let choice = match gui.get_variable("_root.paragonChoice") {
             Val::String(s) if !s.is_empty() => {
                 gui.set_variable("_root.paragonChoice", Val::String(String::new()));
-                s
+                Some(s)
             }
-            _ if self.submenu
-                && world
-                    .get_resource::<ButtonInput<KeyCode>>()
-                    .is_some_and(|k| k.just_pressed(KeyCode::Escape)) =>
-            {
-                "CoopBackButton".into()
-            }
-            _ => return,
+            _ => None,
         };
-        match (self.submenu, choice.as_str()) {
-            (false, "MultiplayerButton") => {
-                self.show(gui, true);
+        if self.page == Page::Main {
+            if choice.as_deref() == Some("MultiplayerButton") {
+                self.open(gui);
                 if screenshot {
                     eprintln!("NATIVE multiplayer choices open");
                 }
             }
-            (true, "CoopBackButton") => self.show(gui, false),
-            (true, button) if !screenshot => {
-                let action = match button {
-                    "CoopHostButton" => Action::Host,
-                    "CoopJoinButton" => Action::Join,
-                    "CoopPairButton" => Action::Pair,
-                    _ => return,
-                };
-                match action.launch() {
-                    Ok(()) => {
-                        self.leaving = true;
-                        world.write_message(AppExit::Success);
-                    }
-                    Err(error) => {
-                        warn!("Cannot launch {action:?}: {error}");
-                        gui.invoke(
-                            &format!("{PANEL}.{button}"),
-                            "SetText",
-                            &[Val::String("Check launcher files".into())],
-                        );
-                    }
-                }
-            }
-            _ => {}
+        } else if keys.is_some_and(|k| k.just_pressed(KeyCode::Escape)) {
+            self.back(gui);
+        } else if let Some(index) = choice
+            .as_deref()
+            .and_then(|s| ROWS[1..].iter().position(|name| *name == s))
+            && !self.rows()[index].is_empty()
+        {
+            self.press(gui, index, screenshot);
+        }
+        self.render(gui);
+        if self.leaving {
+            world.write_message(AppExit::Success);
         }
     }
 }
 
-#[test]
-fn multiplayer_buttons_only_start_the_sibling_launchers() {
-    assert_eq!(Action::Host.launcher(), ("companion-host", None));
-    assert_eq!(Action::Join.launcher(), ("companion-join", None));
-    assert_eq!(Action::Pair.launcher(), ("companion-host", Some("--pair")));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_filters_and_paginates_real_rows_without_exposing_endpoints() {
+        let mut menu = Menu {
+            page: Page::Browse,
+            online: true,
+            ..default()
+        };
+        menu.rooms = (0..12).map(|i| (format!("Raven {i:04}"), format!("id{i}"))).collect();
+        assert_eq!(menu.rows()[2], "Raven 0000");
+        assert_eq!(menu.rows()[7], "Next  1/3");
+        menu.offset = 10;
+        assert_eq!(menu.rows()[3], "Raven 0011");
+        assert!(menu.rows()[4].is_empty());
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyV);
+        menu.keyboard(&keys);
+        assert_eq!(menu.offset, 0);
+        assert_eq!(menu.matches().len(), 12);
+        menu.filter = "0011".into();
+        assert_eq!(menu.matches(), [11]);
+        assert_eq!(menu.rows()[2], "Raven 0011");
+        menu.filter = "FOX".into();
+        assert_eq!(menu.rows()[3], "No matches");
+        assert!(menu.matches().is_empty());
+        assert_eq!(menu.rows()[8], "Clear search");
+    }
 }

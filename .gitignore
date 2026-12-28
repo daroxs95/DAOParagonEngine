@@ -1,6 +1,8 @@
 /target/
+/.wrangler/
 /build/
 /dist/
+paragon-lobby.json
 /scratch/
 vcpkg_installed/
 /.claude/settings.local.json

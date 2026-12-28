@@ -9,7 +9,10 @@ use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(feature = "internet")]
+mod discovery;
+#[cfg(feature = "internet")]
 mod internet;
+pub mod lobby;
 
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
@@ -130,6 +133,8 @@ fn restore_environment(command: &mut Command, read: impl Fn(&str) -> Option<std:
         "PARAGON_COOP_INTERFACE",
         "PARAGON_COOP_SCRATCH",
         "PARAGON_COOP_PAIR",
+        "PARAGON_LOBBY_PORT",
+        "PARAGON_LOBBY_CHANNEL",
         "PARAGON_LOAD",
         "PARAGON_NEW_GAME",
     ] {
@@ -223,7 +228,7 @@ fn base_game() -> io::Result<Command> {
     Ok(game)
 }
 
-fn run_guest(invite: &Invite, profile: &Path, pair: bool) -> io::Result<()> {
+fn run_guest(invite: &Invite, profile: &Path, pair: bool, lobby_port: Option<u16>) -> io::Result<()> {
     let local = if invite.ip.is_loopback() {
         Ipv4Addr::LOCALHOST
     } else {
@@ -242,8 +247,19 @@ fn run_guest(invite: &Invite, profile: &Path, pair: bool) -> io::Result<()> {
     if pair {
         game.env_remove("PARAGON_LOG_JSON");
     }
-    println!("Starting Player 2 in a separate game window. Loading the host's session...");
-    if !game.status()?.success() {
+    game.env_remove("PARAGON_LOBBY_PORT")
+        .env_remove("PARAGON_LOBBY_CHANNEL");
+    if let Some(port) = lobby_port {
+        game.env("PARAGON_LOBBY_PORT", port.to_string());
+        lobby::quiet(&mut game);
+    } else {
+        println!("Starting Player 2 in a separate game window. Loading the host's session...");
+    }
+    let mut child = game.spawn()?;
+    if lobby_port.is_some() {
+        lobby::signal("READY")?;
+    }
+    if !child.wait()?.success() {
         return Err(err(
             "Player 2 could not start or lost the host. Check the invitation, installation and DLC.",
         ));
@@ -252,6 +268,10 @@ fn run_guest(invite: &Invite, profile: &Path, pair: bool) -> io::Result<()> {
 }
 
 pub fn join() -> io::Result<()> {
+    #[cfg(feature = "internet")]
+    if let Some(mode) = std::env::args().nth(1) {
+        return lobby::join_command(&mode, std::env::args().nth(2));
+    }
     println!(
         "PARAGON   /   Join a native game\n\nOnly join a trusted friend. This loads their save into a temporary local game profile."
     );
@@ -260,10 +280,10 @@ pub fn join() -> io::Result<()> {
     #[cfg(feature = "internet")]
     if code.starts_with(internet::PREFIX) {
         let (_connection, invite) = internet::Session::join(&code)?;
-        return run_guest(&invite, &profile, false);
+        return run_guest(&invite, &profile, false, None);
     }
     let invite = Invite::parse(&code)?;
-    run_guest(&invite, &profile, false)
+    run_guest(&invite, &profile, false, None)
 }
 
 fn wait_for_game(child: &mut Child, endpoint: SocketAddr) -> io::Result<()> {
@@ -286,6 +306,12 @@ fn wait_for_game(child: &mut Child, endpoint: SocketAddr) -> io::Result<()> {
 
 pub fn host() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "internet")]
+    if let [mode, index, fingerprint] = args.as_slice()
+        && mode == "--lobby"
+    {
+        return lobby::host_command(index, fingerprint);
+    }
     let (pair, local, preset) = match args.as_slice() {
         [] => (false, cfg!(feature = "internet"), None),
         [flag] if flag == "--tailscale" => (false, false, None),
@@ -360,7 +386,7 @@ pub fn host() -> io::Result<()> {
     let guest = if pair {
         // Stagger initial asset indexing. The guest then receives the same save over loopback.
         std::thread::sleep(Duration::from_secs(2));
-        run_guest(&invite, &profile, true)
+        run_guest(&invite, &profile, true, None)
     } else {
         #[cfg(feature = "internet")]
         let code = internet
@@ -390,7 +416,11 @@ pub fn finish(result: io::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
-            if io::stdin().is_terminal() {
+            let lobby = matches!(
+                std::env::args().nth(1).as_deref(),
+                Some("--request" | "--lobbies" | "--lobby")
+            );
+            if !lobby && io::stdin().is_terminal() {
                 let _ = ask("Press Enter to close. ");
             }
             ExitCode::FAILURE

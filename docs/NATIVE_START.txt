@@ -2,23 +2,33 @@ PARAGON  /  NATIVE COMPANION CO-OP
 Windows x64  |  Experimental
 
 Both PCs need Dragon Age Origins installed with matching DLC. Keep the three
-EXE files together. Update both PCs to this build before connecting.
+EXE files and paragon-lobby.json together. Update both PCs before connecting.
+The config file contains the lobby directory address. Keep the same address
+on both PCs. Without the file, Find Game only searches the local network.
 Open paragon.exe and choose Multiplayer on the title screen.
-Host Game and Join Game open the matching launcher for the save or invite.
+Host Game and Find Game open inside the game. Keep both helpers beside
+paragon.exe. They run in the background.
 Test on One PC opens both games using disposable profiles.
 
 TRY IT HERE
-Double-click "Test two games.cmd". This starts two copies of the game with
+Choose Multiplayer > Test on One PC. This starts two copies of the game with
 temporary profiles and the latest save. Click the Player 2 window. Hold W
 to move, Q to rotate and press Tab to change companions. Quit Player 1
 to end the test. The second window is muted. Test progress is discarded.
 
 PLAY WITH A FRIEND
 1. Player 1 backs up the campaign and chooses Multiplayer > Host Game.
-   Choose a save or press Enter for the latest.
-2. Share the private DAO3 invite with one trusted friend.
-3. Player 2 chooses Multiplayer > Join Game, pastes the entire invite
-   and presses Enter. Keep both launcher windows open.
+   Choose a save and select Open Lobby. The newest saves are first.
+2. Tell your friend the name shown in the game. A LAN label means only
+   nearby players on your local network can find the lobby.
+3. Player 2 chooses Multiplayer > Find Game. Type part of the name to
+   filter the results. Click the lobby and choose Request to Join.
+4. Compare the four digits with your friend. Player 1 uses Ctrl+Y to
+   accept or Ctrl+N to decline. Requests expire after about 40 seconds.
+
+Open lobbies are publicly searchable. The Cloudflare directory lists
+temporary connection IDs. Your saves stay off the directory. When Player 2
+disconnects, use Refresh to find the lobby again.
 
 The internet connection is built in. It may use a public testing relay.
 No VPN or port forwarding is required. Your friend may see your IP address.

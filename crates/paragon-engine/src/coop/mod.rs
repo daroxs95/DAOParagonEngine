@@ -105,6 +105,7 @@ pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
 #[derive(Resource)]
 struct Hosting {
     host: Host,
+    room: Option<paragon_coop::launch::lobby::Room>,
     preferred: [Option<u32>; 4],
     connection: Option<u64>,
     last: Option<Instant>,
@@ -148,6 +149,7 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
         Mode::Host(host) => {
             app.insert_resource(Hosting {
                 host,
+                room: None,
                 preferred: [None; 4],
                 connection: None,
                 last: None,
@@ -288,6 +290,9 @@ fn host_frame(world: &mut World) {
         return;
     }
     if in_play(world) {
+        if session.room.is_none() && std::env::var_os("PARAGON_LOBBY_CHANNEL").is_some() {
+            session.room = paragon_coop::launch::lobby::Room::from_launcher();
+        }
         let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
         // An unrelated user-selected save must never silently become part of this session.
         if session
@@ -342,9 +347,20 @@ fn host_frame(world: &mut World) {
             session.held = rules::rules_mut(world).set_paused(true, false);
         }
     }
+    let lobby = session.room.as_ref().map(|room| {
+        let chord = |key| {
+            in_play(world)
+                && world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| {
+                    keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) && keys.just_pressed(key)
+                })
+        };
+        room.update(session.host.connected(), chord(KeyCode::KeyY), chord(KeyCode::KeyN))
+    });
     let Some((_, input)) = packet else {
         let text = if session.host.connected() {
             "Player 2 is loading"
+        } else if let Some(text) = lobby.as_deref() {
+            text
         } else if session.initial {
             "Waiting for Player 2"
         } else {

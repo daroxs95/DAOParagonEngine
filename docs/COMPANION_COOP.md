@@ -4,12 +4,12 @@ Both players run the same Windows x64 build of **paragon.exe**. Each PC renders 
 
 ## Start from the game
 
-Open the **paragon.exe** in this build's **dist** folder. Choose **Multiplayer** on the title screen, then **Host Game**, **Join Game** or **Test on One PC**. The title window closes when the chosen launcher starts. Use the launcher window to select a save or enter the invite. The separate EXEs and test shortcut work too. Use the same new build on both PCs because group selection requires matching network versions.
+Open **paragon.exe** and choose **Multiplayer**. Use **Host Game** for a campaign, **Find Game** for the lobby browser, or **Test on One PC** for two temporary games. Use the same build on both PCs and keep all three executables together. The game starts the networking helpers in the background. The title window closes as the campaign window opens.
 
 ## Try both windows on one PC
 
 1. Open the **dist** folder in the checkout, or extract the Windows ZIP into its own folder. Keep all three EXE files together.
-2. Double-click **Test two games.cmd**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
+2. Choose **Multiplayer → Test on One PC**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
 3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. With two or more companions free, drag a box around them with the left mouse button. Right-click the ground and check that both move on Player 1’s screen. Click the Player 1 window to drive the host.
 4. Quit Player 1 to the desktop and let Player 2 and the launcher close automatically. The launcher clears both temporary profiles on normal exit. This local test discards progress, mutes the second game and only uses loopback.
 
@@ -19,10 +19,11 @@ Use a save in a playable area with the hero selected and at least one other livi
 
 Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. The launchers disable Paragon mods. No game files are included here.
 
-1. Player 1 opens **Multiplayer → Host Game**. Back up the campaign and pick a numbered save in the launcher. Press Enter for the latest save. The host plays on the real profile and can save progress.
-2. Share the entire private `DAO3:` invite with one trusted friend. Keep the launcher windows open throughout play.
-3. Player 2 opens **Multiplayer → Join Game**, pastes the invite and presses Enter. The game loads the host's save in a temporary profile. The host briefly waits while Player 2 loads. No VPN, service account, manual port forwarding or separate networking app is needed.
-4. If Player 2 disconnects while the host is still running the session, run the join launcher again with the current invitation. Starting a new host creates a new code. Loading another save requires a new session.
+1. Player 1 chooses **Multiplayer → Host Game**. Back up the campaign and pick a save. The newest saves appear first. Type part of a name to narrow the list, use **Backspace** to edit it or click **Next** to page through results. Choose **Open Lobby** to play on your real profile.
+2. Wait for the game to load. Tell your friend the name on the in-game banner, for example **Raven 4821**. Anyone using the directory can see an open lobby and ask to join. A **LAN** label means that only local discovery is active.
+3. Player 2 opens **Multiplayer → Find Game**. Type part of the name or number to filter, or click **Refresh** to search again. Pick the matching name and choose **Request to Join**.
+4. Compare the four digits shown on both screens with your friend. Player 1 presses **Ctrl+Y** to approve the matching request or **Ctrl+N** to decline. The prompt expires after about 40 seconds. Only approve someone you trust. After approval, Player 2 receives a save copy in a temporary profile.
+5. The lobby is hidden while the second seat is occupied. To reconnect, search for it again when it reopens. Loading another save or closing the host session ends that lobby.
 
 ## Pausing and ending a session
 
@@ -32,9 +33,9 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 - **Ctrl+Shift+F12** ends co-op and lets Player 1 continue the campaign solo.
 - **Return to the main menu** ends co-op and takes Player 1 to the title screen. **Quit to desktop** closes Player 1's game.
 
-When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, choose **Multiplayer** from Player 1's title screen. Each new session starts with a fresh invite or fresh test profiles.
+When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, choose **Multiplayer** from Player 1's title screen. Each new session starts with a fresh lobby or fresh test profiles.
 
-**Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The internet launchers use [iroh](https://docs.iroh.computer/concepts/nat-traversal) to make an encrypted connection. It can start through a relay and switch to a direct link between the two PCs. A peer can learn your IP. [Relays can see connection metadata](https://docs.iroh.computer/about/faq), including addresses and peer IDs. The [public relay service](https://docs.iroh.computer/add-a-relay) is for development and testing. Network restrictions and rate limits may cause delays or prevent a connection. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
+**Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The internet launchers use [iroh](https://docs.iroh.computer/concepts/nat-traversal) to make an encrypted connection. It can start through a relay and switch to a direct link between the two PCs. A peer can learn your IP. [Relays can see connection metadata](https://docs.iroh.computer/about/faq), including addresses and peer IDs. The [public relay service](https://docs.iroh.computer/add-a-relay) is for development and testing. Network restrictions and rate limits may cause delays or prevent a connection. The Cloudflare directory lists temporary public endpoint IDs. Clients derive lobby names from those IDs. No save names, campaign data, local login names or game credentials are sent to the directory. The directory receives ordinary request metadata such as an IP address. Hosts renew listings every 18 seconds and expired listings disappear within a minute of the last successful renewal. The executable files are unsigned.
 
 ## Controls
 
@@ -85,10 +86,16 @@ Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the
 
 - **No saves.** Check `Documents\BioWare\Dragon Age\Characters\<character>\Saves\<slot>` for a PC .das file under 64 MiB. The host lists saves newest first.
 - **Game files missing.** Set `$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'` in PowerShell, replacing the example with your installation folder, then start the launcher in that shell.
-- **Connection failed.** Check that both players have the same build and that the host is still running. Paste the entire current invite and keep both launchers open. Only one guest can join. A network that blocks the relay or UDP may delay or prevent a connection. Leave port 39772 closed to the public internet.
-- **Optional private network.** The previous Tailscale mode is available with `companion-host.exe --tailscale`. Use the matching `DAO2:` invitation on the same private network. The regular Host Game option uses `DAO3:`.
+- **No lobby found.** Check that both players have the same build and that the host has finished loading. Clear the search and refresh. A full lobby is hidden. The browser also checks the local network via UDP 39773. Direct local connections use UDP 39775. Leave TCP 39772 closed to the public internet.
+- **Optional private network.** The previous Tailscale mode is available with `companion-host.exe --tailscale`. Use the matching `DAO2:` invitation on the same private network. Opening the standalone helper programs directly still supports private `DAO3:` invitations.
 - **The guest fails to load.** Check both builds and DLC, then start a fresh session in a quiet area. If the two-window test is slow, running twice on one PC may exceed the available graphics memory.
 - **Separate launchers on one PC.** For a manual loopback test use `.\companion-host.exe --local` and paste its code into `companion-join.exe`. This mode uses the host's actual profile. Use `--pair` for disposable saves.
+
+## Lobby configuration
+
+Keep `paragon-lobby.json` beside `companion-host.exe` and `companion-join.exe`. The Windows ZIP includes a configured copy. Both players need the same HTTPS origin in `directory_url`. The helpers append the lobby path and read the file each time you open a lobby or refresh the list. Reopen an existing lobby after editing the file.
+
+The file is ignored by Git. Anyone receiving the ZIP can read this address, so keep passwords and tokens out of it. A missing file or an empty `directory_url` enables LAN discovery only. The optional runtime environment variable `PARAGON_LOBBY_DIRECTORY` overrides the file, including for local tests.
 
 ## Build from this checkout
 
@@ -101,4 +108,4 @@ Follow the prerequisites in `dev/BUILD.md`. In PowerShell from the repository ro
 .\tools\build.ps1 test --locked --lib -p paragon-engine --features coop coop::
 ```
 
-Build the internet launchers last. Place the three release EXEs and `tools\Test two games.cmd` together. The game runs solo when opened directly. The co-op build does not enable the separate Bevy remote control feature.
+Build the internet launchers last. Place the three release EXEs and `tools\Test two games.cmd` together. Copy `tools/lobby-directory/paragon-lobby.example.json` alongside them as `paragon-lobby.json` and set `directory_url` to your own directory origin. See [Worker setup](../tools/lobby-directory/README.md) in the source checkout. The game runs solo when opened directly. The co-op build does not enable the separate Bevy remote control feature.
