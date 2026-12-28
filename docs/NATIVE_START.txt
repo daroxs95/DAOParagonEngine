@@ -45,7 +45,7 @@ Player 1 can pause both games with Esc. Resume to keep playing together.
 Returning to the main menu ends co-op and leaves Player 1 at the title
 screen. Quitting to desktop closes Player 1. In either case Player 2 sees
 "Session ended" for four seconds and then closes automatically.
-To play together again, start a new session from the launcher.
+To play together again, choose Multiplayer on Player 1's title screen.
 
 Some world changes, scripted scenes and effects can differ between PCs.
 See COMPANION_COOP.md for setup, limits and troubleshooting.

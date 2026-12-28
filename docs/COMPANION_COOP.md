@@ -30,7 +30,7 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 - **Ctrl+Shift+F12** ends co-op and lets Player 1 continue the campaign solo.
 - **Return to the main menu** ends co-op and takes Player 1 to the title screen. **Quit to desktop** closes Player 1's game.
 
-When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, close the remaining game window and start a fresh session from the launcher.
+When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, choose **Multiplayer** from Player 1's title screen. Each new session starts with a fresh invite or fresh test profiles.
 
 **Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The protocol relies on the private network for encryption. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
 

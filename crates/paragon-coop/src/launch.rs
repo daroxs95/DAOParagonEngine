@@ -109,6 +109,40 @@ fn slots(profile: &Path) -> io::Result<Vec<Slot>> {
     Ok(found)
 }
 
+// The pair launcher overrides these for the lifetime of the test window. The
+// next launcher needs the original values even if a custom profile was used.
+const PROFILE_OVERRIDES: [&str; 4] = ["PARAGON_DOCUMENTS", "PARAGON_SAVES", "PARAGON_OPTIONS", "PARAGON_SIZE"];
+
+/// Starting from a returned title must never inherit an invite, a forced load,
+/// or a path into the old launcher's soon-to-be-deleted session directory.
+pub fn prepare_title_launcher(command: &mut Command) {
+    restore_environment(command, |key| std::env::var_os(key));
+}
+
+fn restore_environment(command: &mut Command, read: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    for key in [
+        "PARAGON_COOP_HOST",
+        "PARAGON_COOP_JOIN",
+        "PARAGON_COOP_TOKEN",
+        "PARAGON_COOP_INTERFACE",
+        "PARAGON_COOP_SCRATCH",
+        "PARAGON_COOP_PAIR",
+        "PARAGON_LOAD",
+        "PARAGON_NEW_GAME",
+    ] {
+        command.env_remove(key);
+    }
+    if read("PARAGON_COOP_SCRATCH").is_some() {
+        for key in PROFILE_OVERRIDES {
+            let saved = format!("PARAGON_COOP_ORIGINAL_{key}");
+            command.env_remove(key).env_remove(&saved);
+            if let Some(value) = read(&saved) {
+                command.env(key, value);
+            }
+        }
+    }
+}
+
 /// A session creates this randomly named directory itself, never a path supplied by the peer.
 struct Scratch(PathBuf);
 impl Scratch {
@@ -139,6 +173,15 @@ impl Scratch {
             .env("PARAGON_COOP_SCRATCH", dir);
         if pair {
             game.env("PARAGON_SIZE", "960,540").env("PARAGON_COOP_PAIR", "1");
+            if source.is_some() {
+                for key in PROFILE_OVERRIDES {
+                    let saved = format!("PARAGON_COOP_ORIGINAL_{key}");
+                    game.env_remove(&saved);
+                    if let Some(value) = std::env::var_os(key) {
+                        game.env(saved, value);
+                    }
+                }
+            }
             if source.is_none() {
                 game.env("PARAGON_SOUND", "off");
             }
@@ -337,6 +380,36 @@ pub fn finish(result: io::Result<()>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn returning_to_multiplayer_discards_the_invite_and_scratch_profile() {
+        let mut next = Command::new("companion-host");
+        restore_environment(&mut next, |key| match key {
+            "PARAGON_COOP_SCRATCH" | "PARAGON_SAVES" => Some("temporary".into()),
+            "PARAGON_COOP_ORIGINAL_PARAGON_SAVES" => Some("original".into()),
+            _ => None,
+        });
+        let changes: std::collections::BTreeMap<_, _> = next.get_envs().collect();
+        for key in [
+            "PARAGON_COOP_HOST",
+            "PARAGON_LOAD",
+            "PARAGON_COOP_SCRATCH",
+            "PARAGON_COOP_PAIR",
+            "PARAGON_OPTIONS",
+            "PARAGON_DOCUMENTS",
+            "PARAGON_SIZE",
+            "PARAGON_COOP_ORIGINAL_PARAGON_SAVES",
+        ] {
+            assert_eq!(changes[std::ffi::OsStr::new(key)], None);
+        }
+        assert_eq!(
+            changes[std::ffi::OsStr::new("PARAGON_SAVES")],
+            Some(std::ffi::OsStr::new("original"))
+        );
+        let mut direct = Command::new("companion-host");
+        restore_environment(&mut direct, |_| None);
+        assert!(!direct.get_envs().any(|(key, _)| key == "PARAGON_SAVES"));
+    }
+
     #[test]
     fn only_a_running_tailnet_with_a_known_peer_can_join() {
         let mut v = serde_json::json!({"BackendState":"Running","Self":{"TailscaleIPs":["100.95.10.1"]},"Peer":{"friend":{"TailscaleIPs":["100.95.10.2"]}}});

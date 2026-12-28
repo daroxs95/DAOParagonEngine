@@ -1,4 +1,4 @@
-//! Multiplayer on the solo PC title screen. All artwork, fonts and hit areas come
+//! Multiplayer on the PC title screen. All artwork, fonts and hit areas come
 //! from the installed title movie. Menu clicks can only launch fixed sibling programs.
 use bevy::prelude::*;
 use paragon_gui::patch::{self as swf, Op, Placement, Value, do_op, function, join, push};
@@ -34,7 +34,7 @@ fn root() -> Vec<u8> {
 /// Add sibling instances of the menu's existing push button. The only notification
 /// from the movie is a fixed ID written by each button's normal activation callback.
 pub(crate) fn patch(movie: &[u8]) -> Option<Vec<u8>> {
-    if std::env::var_os("PARAGON_COOP_HOST").is_some() || std::env::var_os("PARAGON_COOP_JOIN").is_some() {
+    if std::env::var_os("PARAGON_COOP_JOIN").is_some() {
         return None;
     }
     let first = swf::find_instance(movie, "ResumeButton")?;
@@ -115,6 +115,7 @@ impl Action {
         }
         let mut command = Command::new(executable);
         command.args(arg);
+        paragon_coop::launch::prepare_title_launcher(&mut command);
         // The launcher needs an interactive console for the save or private invitation.
         #[cfg(windows)]
         {
@@ -162,7 +163,10 @@ impl Menu {
     }
 
     pub(crate) fn update(&mut self, gui: &mut Gui, world: &mut World) {
-        if self.leaving || gui.get_variable("StartMenu.ms_StartMenuButtons._visible") != Val::Bool(true) {
+        if self.leaving
+            || world.contains_resource::<super::Hosting>()
+            || gui.get_variable("StartMenu.ms_StartMenuButtons._visible") != Val::Bool(true)
+        {
             return;
         }
         let primary = "StartMenu.ms_StartMenuButtons.MultiplayerButton";
