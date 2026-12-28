@@ -531,7 +531,7 @@ pub(super) fn fit_coop_startup(options: &mut paragon_core::gui::panels::options:
     }
     // Leave standard 1080p profiles alone. On oversized profiles, leave room for
     // the loaded area and HUD. Even 2x scene MSAA can exhaust the remaining budget.
-    let scale = (1600.0 / f64::from(width)).min(900.0 / f64::from(height));
+    let scale = (1280.0 / f64::from(width)).min(720.0 / f64::from(height));
     let fit = |length: u32| ((f64::from(length) * scale).round() as u32).max(200);
     options.set("VideoOptions.ResolutionWidth", &fit(width).to_string());
     options.set("VideoOptions.ResolutionHeight", &fit(height).to_string());
@@ -882,10 +882,10 @@ mod tests {
     fn coop_startup_fits_inherited_size_and_leaves_explicit_sizes_alone() {
         use paragon_core::gui::panels::options::Options;
         for (size, override_size, expected, windowed) in [
-            ((3840, 2160), None, (1600, 900), true),
-            ((3440, 1440), None, (1600, 670), true),
-            ((2560, 1600), None, (1440, 900), true),
-            ((2560, 1440), Some("invalid"), (1600, 900), true),
+            ((3840, 2160), None, (1280, 720), true),
+            ((3440, 1440), None, (1280, 536), true),
+            ((2560, 1600), None, (1152, 720), true),
+            ((2560, 1440), Some("invalid"), (1280, 720), true),
             ((1920, 1080), None, (1920, 1080), false),
             ((1280, 720), None, (1280, 720), false),
             ((3840, 2160), Some("2560,1440"), (2560, 1440), false),
@@ -922,12 +922,12 @@ mod tests {
         use paragon_core::gui::panels::options::Options;
         let ini = "[VideoOptions]\nResolutionWidth=2560\nResolutionHeight=1600\n";
         for (key, value, expected) in [
-            ("VideoOptions.ResolutionWidth", "1600", (1600, 900)),
-            ("VideoOptions.ResolutionHeight", "1080", (1440, 1080)),
+            ("VideoOptions.ResolutionWidth", "1280", (1280, 720)),
+            ("VideoOptions.ResolutionHeight", "864", (1152, 864)),
         ] {
             let mut options = Options::from_texts(Some(ini), None);
             fit_coop_startup(&mut options, None);
-            assert_eq!(options.resolution(), (1440, 900));
+            assert_eq!(options.resolution(), (1152, 720));
             options.set(key, value);
             let merged = options.commit_options_message_into(Some(ini));
             assert_eq!(Options::from_texts(Some(&merged), None).resolution(), expected);
@@ -941,7 +941,7 @@ mod tests {
         let ini = "[VideoOptions]\nFullScreen=1\nResolutionWidth=3840\nResolutionHeight=2160\nAntialiasingLevel=8\n";
         let mut options = Options::from_texts(Some(ini), None);
         fit_coop_startup(&mut options, None);
-        assert_eq!(options.saved().resolution(), (1600, 900));
+        assert_eq!(options.saved().resolution(), (1280, 720));
         assert_eq!(options.saved().number("VideoOptions.AntialiasingLevel"), 0.0);
         assert!(options.saved().display_mode().windowed);
         assert_eq!(options.changed_display(), None);

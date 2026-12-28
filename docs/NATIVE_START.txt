@@ -9,7 +9,7 @@ Open paragon.exe and choose Multiplayer on the title screen.
 The Host Game tab opens first. Select a save to see its details.
 The game starts both networking helpers in the background as needed.
 If your saved width exceeds 1920 or height exceeds 1080, the game opens
-in a window up to 1600 x 900 with scene anti-aliasing off. This leaves
+in a window up to 1280 x 720 with scene anti-aliasing off. This leaves
 your original settings intact. Adjust them in Options > Video.
 
 TRY IT HERE
