@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(feature = "internet")]
+mod internet;
+
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -252,8 +255,14 @@ pub fn join() -> io::Result<()> {
     println!(
         "PARAGON   /   Join a native game\n\nOnly join a trusted friend. This loads their save into a temporary local game profile."
     );
-    let invite = Invite::parse(&ask("Paste the host's DAO2 invite and press Enter > ")?)?;
+    let code = ask("Paste the host's invite and press Enter > ")?;
     let profile = paragon_assets::profile_folder().ok_or_else(|| err("Cannot find the game profile"))?;
+    #[cfg(feature = "internet")]
+    if code.starts_with(internet::PREFIX) {
+        let (_connection, invite) = internet::Session::join(&code)?;
+        return run_guest(&invite, &profile, false);
+    }
+    let invite = Invite::parse(&code)?;
     run_guest(&invite, &profile, false)
 }
 
@@ -278,7 +287,8 @@ fn wait_for_game(child: &mut Child, endpoint: SocketAddr) -> io::Result<()> {
 pub fn host() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (pair, local, preset) = match args.as_slice() {
-        [] => (false, false, None),
+        [] => (false, cfg!(feature = "internet"), None),
+        [flag] if flag == "--tailscale" => (false, false, None),
         [flag] if flag == "--local" => (false, true, None),
         [flag] if flag == "--pair" => (true, true, Some(1usize)),
         [flag, slot] if flag == "--pair" => (
@@ -286,7 +296,11 @@ pub fn host() -> io::Result<()> {
             true,
             Some(slot.parse().map_err(|_| err("Use a positive save index"))?),
         ),
-        _ => return Err(err("Usage: companion-host [--local | --pair [save number]]")),
+        _ => {
+            return Err(err(
+                "Usage: companion-host [--local | --tailscale | --pair [save number]]",
+            ));
+        }
     };
     let ip = if local {
         Ipv4Addr::LOCALHOST
@@ -325,6 +339,8 @@ pub fn host() -> io::Result<()> {
         .ok_or_else(|| err("No such save"))?;
     let invite = Invite::new(ip)?;
     let mut game = base_game()?;
+    #[cfg(feature = "internet")]
+    let internet = args.is_empty().then(|| internet::Session::host(&invite)).transpose()?;
     let _scratch = if pair {
         Some(Scratch::new(&mut game, &profile, Some(&selected.path), true)?)
     } else {
@@ -346,9 +362,14 @@ pub fn host() -> io::Result<()> {
         std::thread::sleep(Duration::from_secs(2));
         run_guest(&invite, &profile, true)
     } else {
+        #[cfg(feature = "internet")]
+        let code = internet
+            .as_ref()
+            .map_or_else(|| invite.code(), |(_, code)| code.clone());
+        #[cfg(not(feature = "internet"))]
+        let code = invite.code();
         println!(
-            "\nPrivate invite for companion-join.exe\n\n{}\n\nKeep this window open. Ctrl+Shift+F12 in game ends co-op.",
-            invite.code()
+            "\nPrivate invite for Join Game\n\n{code}\n\nShare only with your friend. Keep this window open. Ctrl+Shift+F12 in game ends co-op."
         );
         Ok(())
     };

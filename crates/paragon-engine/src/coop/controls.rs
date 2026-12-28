@@ -152,6 +152,7 @@ pub(super) fn install(app: &mut App) {
             books: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("guest"),
             pointer: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("pointer"),
             targeting: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("targeting"),
+            gear: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("gear"),
             ..default()
         }),
         ..default()
@@ -174,6 +175,7 @@ struct Playback {
     books: bool,
     pointer: bool,
     targeting: bool,
+    gear: bool,
 }
 
 impl Playback {
@@ -181,6 +183,12 @@ impl Playback {
         let before = self.elapsed;
         self.elapsed += seconds.min(0.1);
         keys.reset_all();
+        if self.gear {
+            if before < 1. && self.elapsed >= 1. {
+                keys.press(KeyCode::KeyI);
+            }
+            return;
+        }
         if self.targeting {
             for (at, key) in [
                 (7., KeyCode::Digit2),

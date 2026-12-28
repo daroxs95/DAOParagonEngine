@@ -1,8 +1,10 @@
 //! The local movies only describe the edit. The host resolves the assigned character
 //! and item from its own roster and inventory, then calls the native GUI handlers.
+use crate::ui::gui::screen_messages::inventory::{self, ItemAction};
 use crate::{scripting::rules, ui::gui::SharedTree};
 use bevy::prelude::*;
-use paragon_coop::GearAction;
+use paragon_coop::{EquipmentResult, GearAction};
+use paragon_core::game::items::GuiItemMove;
 use paragon_core::{
     game::{
         Game,
@@ -25,6 +27,90 @@ use std::{
 struct Pending {
     edits: VecDeque<(Instant, u32, GearAction)>,
     sent: Option<Instant>,
+    sequence: u32,
+    waiting: Option<(u32, Instant)>,
+    notice: Option<(Instant, &'static str)>,
+}
+
+impl Pending {
+    fn notice(&mut self, text: &'static str) {
+        self.notice = Some((Instant::now(), text));
+    }
+
+    fn receive(&mut self, receipt: Option<(u32, EquipmentResult)>) -> Option<GuiItemMove> {
+        let (seq, sent) = self.waiting?;
+        if let Some((id, outcome)) = receipt.filter(|(id, _)| *id == seq) {
+            self.waiting = None;
+            let moved = GuiItemMove {
+                done: outcome.done,
+                sound_row: outcome.sound_row.map(i32::from),
+                flash_full: outcome.flash_full,
+            };
+            self.notice(if moved.done {
+                "Equipment changed"
+            } else if moved.flash_full {
+                "Inventory full. Item still equipped."
+            } else {
+                "Equipment unchanged"
+            });
+            if std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("gear") {
+                eprintln!("NATIVE gear receipt {id} {moved:?}");
+            }
+            return Some(moved);
+        }
+        if sent.elapsed() >= Duration::from_secs(3) {
+            self.waiting = None;
+            self.notice("Equipment change unconfirmed");
+        }
+        None
+    }
+}
+
+pub(super) fn feedback(world: &World) -> Option<&'static str> {
+    let pending = world.get_resource::<Pending>()?;
+    if pending.waiting.is_some() {
+        return Some("Changing equipment…");
+    }
+    let (at, text) = pending.notice?;
+    (at.elapsed() < Duration::from_secs(4)).then_some(text)
+}
+
+pub(super) fn request(
+    world: &mut World,
+    actor: Option<u32>,
+    state: &paragon_coop::Snapshot,
+) -> Option<paragon_coop::Input> {
+    let mut pending = world.get_resource_mut::<Pending>()?;
+    let moved = pending.receive(state.equipment);
+    if pending.waiting.is_some() {
+        return None;
+    }
+    if actor.is_none() && !pending.edits.is_empty() {
+        pending.edits.clear();
+        pending.notice("Wait for play to resume and try again");
+    }
+    if let Some(moved) = moved
+        && let Some(tree) = world.get_resource::<SharedTree>()
+    {
+        inventory::present(tree, moved);
+    }
+    let action = take(world, actor)?;
+    let mut input = paragon_coop::Input {
+        gear: Some(action),
+        caster: state.actor,
+        ..default()
+    };
+    if matches!(action, GearAction::Equip { .. } | GearAction::Unequip { .. }) {
+        let mut pending = world.resource_mut::<Pending>();
+        pending.sequence = pending.sequence.wrapping_add(1).max(1);
+        input.seq = pending.sequence;
+        pending.waiting = Some((input.seq, Instant::now()));
+    }
+    Some(input)
+}
+
+pub(super) fn clear(world: &mut World) {
+    world.remove_resource::<Pending>();
 }
 
 pub(super) fn enqueue(w: &mut Rules, actor: u32, action: GearAction) {
@@ -108,20 +194,6 @@ fn resolve(w: &Rules, actor: u32, id: u32, expected: u64, worn: bool) -> Option<
 fn parse(w: &Rules, actor: u32, name: &str, args: &str) -> Option<GearAction> {
     match name {
         "SelectedChar.SwitchWeaponSet" | "SelectedChar.SwitchWeaponSetNow" => Some(GearAction::SwapWeapons),
-        "SelectedChar.EquipItem" | "SelectedChar.UnequipItem" => {
-            let mut fields = args.split_whitespace();
-            let raw = fields.next()?.parse::<i64>().ok()?;
-            if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&raw) {
-                return None;
-            }
-            let item = raw as u32;
-            let marker = marker(w, item)?;
-            if name == "SelectedChar.UnequipItem" {
-                return Some(GearAction::Unequip { item, marker });
-            }
-            let slot = fields.next().unwrap_or("255").parse::<u8>().ok()?;
-            (slot < 20 || slot == u8::MAX).then_some(GearAction::Equip { item, marker, slot })
-        }
         "SelectedChar.SetQuickslot" => {
             let (who, slot, ability, tag, _) = parse_set_quickslot_args(args)?;
             if who != actor
@@ -149,11 +221,7 @@ fn parse(w: &Rules, actor: u32, name: &str, args: &str) -> Option<GearAction> {
 pub(super) fn consume(w: &mut Rules, tree: &SharedTree, name: &str, args: &str) -> bool {
     if !matches!(
         name,
-        "SelectedChar.EquipItem"
-            | "SelectedChar.UnequipItem"
-            | "SelectedChar.SwitchWeaponSet"
-            | "SelectedChar.SwitchWeaponSetNow"
-            | "SelectedChar.SetQuickslot"
+        "SelectedChar.SwitchWeaponSet" | "SelectedChar.SwitchWeaponSetNow" | "SelectedChar.SetQuickslot"
     ) {
         return false;
     }
@@ -166,6 +234,59 @@ pub(super) fn consume(w: &mut Rules, tree: &SharedTree, name: &str, args: &str) 
     true
 }
 
+// The standard inventory handler has already resolved the selected character,
+// item and slot. The network carries just the intent and an item identity check.
+fn item_request(w: &Rules, item: u32, action: ItemAction) -> Option<GearAction> {
+    let marker = marker(w, item)?;
+    match action {
+        ItemAction::Equip(slot) if slot == 255 || (0..20).contains(&slot) => Some(GearAction::Equip {
+            item,
+            marker,
+            slot: slot as u8,
+        }),
+        ItemAction::Unequip => Some(GearAction::Unequip { item, marker }),
+        _ => None,
+    }
+}
+
+pub(crate) fn queue_item(w: &mut Rules, actor: u32, item: u32, action: ItemAction) {
+    if actor != selection::controlled(w.party_state()) {
+        w.ecs_mut()
+            .get_resource_or_init::<Pending>()
+            .notice("Select this character before changing equipment");
+    } else if let Some(action) = item_request(w, item, action) {
+        enqueue(w, actor, action);
+    } else {
+        w.ecs_mut()
+            .get_resource_or_init::<Pending>()
+            .notice("Equipment unchanged");
+    }
+}
+
+/// Validate the sender's access before giving a move to the same native handler
+/// as a local click. The game decides capacity, stack merging, sounds and feedback.
+fn equipment(game: &mut Game<'_>, actor: u32, action: GearAction) -> Option<GuiItemMove> {
+    let w = &*game.world;
+    if !w.creature(actor)?.gear.can_change_equipment || effects_flags(w, game.tables, actor) & FLAG_DISABLE_INPUT != 0 {
+        return None;
+    }
+    let (item, command) = match action {
+        GearAction::Unequip { item, marker } => (resolve(w, actor, item, marker, true)?, ItemAction::Unequip),
+        GearAction::Equip { item, marker, slot } => {
+            let item = resolve(w, actor, item, marker, false)?;
+            // Native equip can remove ammunition before rejecting an invalid slot.
+            let mask = bitm_base::equippable_slots(game.tables, w.item(item)?.base_item)
+                & items::can_use::available_slots(game.tables, &w.get(actor)?.tag);
+            if mask == 0 || (slot != u8::MAX && (slot >= 20 || mask & (1 << slot) == 0)) {
+                return None;
+            }
+            (item, ItemAction::Equip(i32::from(slot)))
+        }
+        _ => return None,
+    };
+    Some(command.apply(game, actor, item))
+}
+
 fn change(game: &mut Game<'_>, actor: u32, action: GearAction) -> bool {
     let w = &*game.world;
     let Some(c) = w.creature(actor) else {
@@ -175,34 +296,6 @@ fn change(game: &mut Game<'_>, actor: u32, action: GearAction) -> bool {
         return false;
     }
     match action {
-        GearAction::Equip { item, marker, slot } => {
-            if !c.gear.can_change_equipment || (slot >= 20 && slot != u8::MAX) {
-                return false;
-            }
-            let Some(item) = resolve(w, actor, item, marker, false) else {
-                return false;
-            };
-            // Native Equip can remove ammunition and weapons before validating
-            // a destination slot. Reject invalid requests ahead of those effects.
-            let (Some(data), Some(wearer)) = (w.item(item), w.get(actor)) else {
-                return false;
-            };
-            let mask = bitm_base::equippable_slots(game.tables, data.base_item)
-                & items::can_use::available_slots(game.tables, &wearer.tag);
-            if mask == 0 || (slot != u8::MAX && mask & (1 << slot) == 0) {
-                return false;
-            }
-            items::equip_item_gui(game, actor, item, i32::from(slot)).done
-        }
-        GearAction::Unequip { item, marker } => {
-            if !c.gear.can_change_equipment {
-                return false;
-            }
-            let Some(item) = resolve(w, actor, item, marker, true) else {
-                return false;
-            };
-            items::unequip_item_gui(game, actor, item).done
-        }
         GearAction::SwapWeapons => {
             let Some(obj) = w.get(actor) else {
                 return false;
@@ -263,17 +356,22 @@ fn change(game: &mut Game<'_>, actor: u32, action: GearAction) -> bool {
     }
 }
 
-pub(super) fn apply(world: &mut World, actor: u32, action: GearAction) -> bool {
+pub(super) fn apply(world: &mut World, actor: u32, action: GearAction) -> GuiItemMove {
     if !rules::has_rules(world) || !GuestControlled::owns(rules::rules(world), actor) {
-        return false;
+        return default();
     }
-    if matches!(
-        action,
-        GearAction::LevelUp { .. } | GearAction::AutoLevelUp | GearAction::SetAutoLevel { .. }
-    ) {
-        return super::leveling::apply(world, actor, action);
-    }
-    rules::with_game(world, |f| change(&mut f.game, actor, action)).unwrap_or(false)
+    let done = match action {
+        GearAction::Equip { .. } | GearAction::Unequip { .. } => {
+            return rules::with_game(world, |f| equipment(&mut f.game, actor, action))
+                .flatten()
+                .unwrap_or_default();
+        }
+        GearAction::LevelUp { .. } | GearAction::AutoLevelUp | GearAction::SetAutoLevel { .. } => {
+            super::leveling::apply(world, actor, action)
+        }
+        _ => rules::with_game(world, |f| change(&mut f.game, actor, action)).unwrap_or(false),
+    };
+    GuiItemMove { done, ..default() }
 }
 
 #[cfg(test)]
@@ -322,22 +420,29 @@ mod tests {
         assert_eq!(resolve(&w, actor, 9999, expected, false), Some(item));
         let second = pack(&mut w);
         assert_eq!(resolve(&w, actor, 9999, expected, false), None);
-        let action = parse(&w, actor, "SelectedChar.EquipItem", &format!("{item} 4")).unwrap();
-        let invalid = parse(&w, actor, "SelectedChar.EquipItem", &format!("{item} 2")).unwrap();
+        let action = item_request(&w, item, ItemAction::Equip(4)).unwrap();
+        let invalid = item_request(&w, item, ItemAction::Equip(2)).unwrap();
         let mut game = Game::bare(&mut w);
         game.tables = &Tables;
-        assert!(!change(&mut game, actor, invalid));
+        assert!(equipment(&mut game, actor, invalid).is_none());
         assert!(game.world.party_backpack().contains(&item));
-        assert!(change(&mut game, actor, action));
+        assert!(equipment(&mut game, actor, action).unwrap().done);
         assert_eq!(game.world.holdings(actor).unwrap().equipped.get(&4), Some(&item));
         let other = game.world.add(ObjectType::Creature, "other", "", actor, Position::ZERO);
         assert_eq!(resolve(game.world, other, item, expected, true), None);
         assert_eq!(resolve(game.world, actor, second, expected, true), None);
-        assert!(!change(&mut game, actor, action));
-        let remove = parse(game.world, actor, "SelectedChar.UnequipItem", &item.to_string()).unwrap();
-        assert!(change(&mut game, actor, remove));
+        assert!(equipment(&mut game, actor, action).is_none());
+        let remove = item_request(game.world, item, ItemAction::Unequip).unwrap();
+        let party = game.world.party();
+        game.world.set_max_slots(party, 1);
+        assert!(equipment(&mut game, actor, remove).unwrap().flash_full);
+        assert_eq!(game.world.holdings(actor).unwrap().equipped.get(&4), Some(&item));
+        assert!(!game.world.party_backpack().contains(&item));
+        game.world.set_max_slots(party, 2);
+        assert!(equipment(&mut game, actor, remove).unwrap().done);
+        assert!(!game.world.holdings(actor).unwrap().equipped.contains_key(&4));
         assert!(game.world.party_backpack().contains(&item));
-        assert!(!change(&mut game, actor, remove));
+        assert!(equipment(&mut game, actor, remove).is_none());
     }
 
     #[test]
@@ -372,7 +477,50 @@ mod tests {
                 item: None
             }
         ));
-        assert!(!apply(game.world.ecs_mut(), actor, action));
+        assert!(!apply(game.world.ecs_mut(), actor, action).done);
+    }
+
+    #[test]
+    fn only_a_matching_receipt_flashes_the_native_inventory_once() {
+        let mut w = Rules::default();
+        let actor = w.hero();
+        selection::set_selection_list(&mut w, &[actor], true);
+        let tree = SharedTree::default();
+        w.ecs_mut().insert_resource(tree.clone());
+        let mut state = paragon_coop::Snapshot {
+            actor: Some(321),
+            ..default()
+        };
+        enqueue(&mut w, actor, GearAction::Unequip { item: 4, marker: 7 });
+        let sent = request(w.ecs_mut(), Some(actor), &state).unwrap();
+        assert_ne!(sent.seq, 0);
+        assert_eq!(sent.caster, state.actor);
+        state.equipment = Some((
+            sent.seq + 1,
+            EquipmentResult {
+                done: false,
+                sound_row: Some(0x11),
+                flash_full: true,
+            },
+        ));
+        assert!(request(w.ecs_mut(), Some(actor), &state).is_none());
+        assert!(tree.lock().invokes.is_empty());
+        state.equipment = Some((
+            sent.seq,
+            EquipmentResult {
+                done: false,
+                sound_row: Some(0x11),
+                flash_full: true,
+            },
+        ));
+        for _ in 0..3 {
+            assert!(request(w.ecs_mut(), Some(actor), &state).is_none());
+        }
+        assert_eq!(tree.lock().invokes.len(), 1);
+        assert_eq!(tree.lock().gui_sounds.as_slice(), &[0x11]);
+        assert_eq!(feedback(w.ecs()), Some("Inventory full. Item still equipped."));
+        clear(w.ecs_mut());
+        assert!(feedback(w.ecs()).is_none());
     }
 
     #[test]

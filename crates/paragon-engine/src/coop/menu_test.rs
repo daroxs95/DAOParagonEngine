@@ -16,6 +16,18 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
         return;
     }
     let desktop = match std::env::var("PARAGON_COOP_TEST_MENU").as_deref() {
+        Ok("gear") if super::scratch(Settings::in_world(app.world())).is_ok() => {
+            match mode {
+                Mode::Guest(..) => {
+                    app.add_systems(Last, (capture_book, guest_unequip, capture_refusal));
+                }
+                Mode::Host(..) => {
+                    app.add_systems(Last, save_and_reload);
+                }
+                Mode::Solo => {}
+            }
+            return;
+        }
         Ok("targeting") if matches!(mode, Mode::Guest(..)) => {
             app.add_systems(Last, capture_aim);
             return;
@@ -55,6 +67,121 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
             });
         }
     }
+}
+
+// Run only on a disposable two-window profile. Drive the inventory through
+// the same message as its movie, then check the native quicksave on disk.
+fn gear_state(w: &paragon_core::world::World, actor: u32, at: &str) -> Option<u32> {
+    let gear = &w.holdings(actor)?.equipped;
+    eprintln!(
+        "NATIVE gear {at} actor={actor} pack={}/{} belt={:?}",
+        w.backpack_entries(actor),
+        w.max_slots(actor),
+        gear.get(&12)
+    );
+    gear.get(&12).copied()
+}
+
+fn guest_unequip(world: &mut World, mut start: Local<Option<Instant>>, mut requested: Local<bool>) {
+    let tree = world.resource::<SharedTree>().clone();
+    if *requested
+        || tree.lock().top() != Screen::Inventory
+        || start.get_or_insert_with(Instant::now).elapsed().as_secs() < 3
+    {
+        return;
+    }
+    *requested = true;
+    let w = super::rules::rules_mut(world);
+    let actor = paragon_core::game::party::selection::controlled(w.party_state());
+    if let Some(id) = gear_state(w, actor, "guest-before") {
+        eprintln!("NATIVE gear unequip={id} displayed={:?}", tree.lock().selected_char);
+        use crate::ui::gui::dispatch;
+        let handled = dispatch::with_cx(world, &tree, |cx| {
+            dispatch::dispatch(cx, &format!("GUI.SelectedChar.UnequipItem {id}"))
+        });
+        eprintln!("NATIVE gear movie command handled={handled:?}");
+    }
+}
+
+fn capture_refusal(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    notice: Option<Res<Notice>>,
+    mut at: Local<Option<Instant>>,
+    mut captured: Local<bool>,
+) {
+    if *captured
+        || !notice.is_some_and(|n| n.0.starts_with("Inventory full"))
+        || at.get_or_insert_with(Instant::now).elapsed().as_millis() < 350
+    {
+        return;
+    }
+    if let Some((path, _)) = &settings.startup.screenshot {
+        *captured = true;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(format!("{path}-refused.png")));
+    }
+}
+
+#[derive(Default)]
+struct SaveTest {
+    start: Option<Instant>,
+    actor: Option<u32>,
+    belt: Option<u32>,
+    step: u8,
+}
+
+fn save_and_reload(world: &mut World, mut test: Local<SaveTest>) {
+    use super::{rules, save_slots, savegame};
+    if !super::in_play(world) {
+        return;
+    }
+    if test.actor.is_none() {
+        test.actor = world.get_resource::<Hosting>().and_then(|host| host.preferred);
+    }
+    let Some(actor) = test.actor else { return };
+    let age = test.start.get_or_insert_with(Instant::now).elapsed().as_secs();
+    match test.step {
+        0 => {
+            test.belt = gear_state(rules::rules(world), actor, "host-before");
+        }
+        1 if age >= 15 => {
+            gear_state(rules::rules(world), actor, "host-presave");
+            let asked = crate::save::saving::quicksave(world);
+            eprintln!("NATIVE gear quicksave asked={asked}");
+        }
+        2 if age >= 19 => {
+            let Ok(name) = std::fs::read_to_string(save_slots::last_played_file_in(world)) else {
+                return;
+            };
+            if !name.to_lowercase().contains("quicksave") {
+                return;
+            }
+            let loaded = savegame::open_in(world, name.trim()).expect("read test quicksave");
+            let party = loaded.save.party.as_ref().unwrap();
+            let worn = party
+                .pool
+                .iter()
+                .find(|c| c.id == Some(actor))
+                .and_then(|c| c.equipment.as_ref())
+                .map(|items| items.iter().map(|i| i.id).collect::<Vec<_>>());
+            let packed = party.backpack.iter().flatten().filter(|i| i.id == test.belt).count();
+            eprintln!("NATIVE gear on-disk equipment={worn:?} belt-in-pack={packed}");
+            savegame::loading::load_opened(world, loaded).expect("reload test quicksave");
+        }
+        3 if age >= 23 => {
+            gear_state(rules::rules(world), actor, "host-reloaded");
+            let packed = rules::rules(world)
+                .party_backpack()
+                .into_iter()
+                .filter(|id| Some(*id) == test.belt)
+                .count();
+            eprintln!("NATIVE gear reloaded belt-in-pack={packed}");
+        }
+        _ => return,
+    }
+    test.step += 1;
 }
 
 /// Hit the native HUD on the 960 x 540 two-window test fixture. This only

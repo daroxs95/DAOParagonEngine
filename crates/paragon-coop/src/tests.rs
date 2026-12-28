@@ -125,6 +125,7 @@ fn gear_and_world_clicks_are_bound_to_the_acting_party_member() {
         slot: u8::MAX,
     };
     let equip = Input {
+        seq: 75,
         caster: Some(22),
         gear: Some(gear),
         ..Input::default()
@@ -157,12 +158,15 @@ fn gear_and_world_clicks_are_bound_to_the_acting_party_member() {
         let sent = keys.poll(now);
         assert_eq!(sent.caster, request.caster);
         assert_eq!(sent.gear, request.gear);
+        assert_eq!(sent.seq, request.seq);
         assert_eq!(sent.interact, request.interact);
         let idle = keys.poll(now);
         assert!(idle.gear.is_none() && idle.interact.is_none() && idle.caster.is_none());
+        assert_eq!(idle.seq, 0);
         keys.accept(request, now);
         let late = keys.poll(now + STALE);
         assert!(late.gear.is_none() && late.interact.is_none());
+        assert_eq!(late.seq, 0);
     }
     assert!(
         !Input {

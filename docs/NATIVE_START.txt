@@ -14,11 +14,14 @@ to move, Q to rotate and press Tab to change companions. Quit Player 1
 to end the test. The second window is muted. Test progress is discarded.
 
 PLAY WITH A FRIEND
-1. Connect the two PCs to the same private Tailscale network.
-2. Player 1 backs up the save, opens companion-host.exe, selects a slot
-   and shares the private DAO2 invite with Player 2. Keep the launcher open.
-3. Player 2 opens companion-join.exe and pastes the invite. Both players
-   get their own game window and camera.
+1. Player 1 backs up the campaign and chooses Multiplayer > Host Game.
+   Choose a save or press Enter for the latest.
+2. Share the private DAO3 invite with one trusted friend.
+3. Player 2 chooses Multiplayer > Join Game, pastes the entire invite
+   and presses Enter. Keep both launcher windows open.
+
+The internet connection is built in. It may use a public testing relay.
+No VPN or port forwarding is required. Your friend may see your IP address.
 
 Only play with a trusted friend. The guest receives a copy of the selected
 save and any refreshed checkpoints. The host can save progress. Use a
@@ -44,6 +47,11 @@ M opens the map, P talents or spells, K skills, C character record,
 I inventory and J journal. Equipment, leveling and quickbar changes can
 trigger a short reload for Player 2. Player 1 handles campaign decisions,
 crafting, travel, saving and loading.
+
+The backpack is shared. If it is full, free a slot and try unequipping
+again. Wait for the equipment change to finish before Player 1 saves.
+Loading a save ends the current multiplayer session. Test on One PC
+keeps its saves only until the test closes.
 
 PLAYER 1
 Select just one character so the others are free for Player 2.

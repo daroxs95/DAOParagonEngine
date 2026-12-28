@@ -1,6 +1,34 @@
 use crate::conversation::dialogue::talks::Talks;
 use crate::ui::gui::{SharedTree, item_views::flash_if_full};
 use bevy::prelude::*;
+use paragon_core::game::{
+    Game,
+    items::{self, GuiItemMove},
+};
+
+/// Both seats enter through the inventory movie. Only the campaign world
+/// performs a move, and only the requesting screen presents its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItemAction {
+    Equip(i32),
+    Unequip,
+    Drop,
+}
+
+impl ItemAction {
+    pub(crate) fn apply(self, game: &mut Game<'_>, actor: u32, item: u32) -> GuiItemMove {
+        match self {
+            Self::Equip(slot) => items::equip_item_gui(game, actor, item, slot),
+            Self::Unequip => items::unequip_item_gui(game, actor, item),
+            Self::Drop => items::drop_item_gui(game, actor, item),
+        }
+    }
+}
+
+pub(crate) fn present(tree: &SharedTree, moved: GuiItemMove) {
+    tree.lock().gui_sounds.extend(moved.sound_row);
+    flash_if_full(tree, moved.flash_full);
+}
 
 pub(super) fn inventory_message(
     name: &str,
@@ -35,16 +63,29 @@ pub(super) fn inventory_message(
             let slot = n.get(1).copied().unwrap_or(255);
             // EquipItemMessage (0x006BE330) and UnequipItemMessage (0x006BC050): the click by the item's type, and
             // the inventory's full overlay for an unequip the backpack refused.
-            let moved = crate::scripting::with_world_functions(world, install, cache, Some(talks), |f| match name {
-                "SelectedChar.EquipItem" => paragon_core::game::items::equip_item_gui(&mut f.game, who, item, slot),
-                "SelectedChar.UnequipItem" => paragon_core::game::items::unequip_item_gui(&mut f.game, who, item),
-                _ => paragon_core::game::items::drop_item_gui(&mut f.game, who, item),
-            });
-            {
-                let mut t = tree.lock();
-                t.gui_sounds.extend(moved.sound_row);
+            let action = match name {
+                "SelectedChar.EquipItem" => ItemAction::Equip(slot),
+                "SelectedChar.UnequipItem" => ItemAction::Unequip,
+                _ => ItemAction::Drop,
+            };
+            #[cfg(feature = "coop")]
+            if world.ecs().contains_resource::<crate::coop::controls::GuestControls>() {
+                // Narrowing a malformed movie argument must never turn it into
+                // a different valid network request.
+                let mut raw = crate::ui::gui::dispatch::numeric_args(args);
+                if raw
+                    .next()
+                    .is_some_and(|id| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&id))
+                    && (!matches!(action, ItemAction::Equip(_)) || raw.next().is_none_or(|s| s == i64::from(slot)))
+                {
+                    crate::coop::gear::queue_item(world, who, item, action);
+                }
+                return true;
             }
-            flash_if_full(tree, moved.flash_full);
+            let moved = crate::scripting::with_world_functions(world, install, cache, Some(talks), |f| {
+                action.apply(&mut f.game, who, item)
+            });
+            present(tree, moved);
             info!("gui: {name} {item} {slot}: {}", moved.done);
         }
         // The quickbar's swap button (EffectBar.as `OnButtonAction`) and the swap key through it (keymap.rs

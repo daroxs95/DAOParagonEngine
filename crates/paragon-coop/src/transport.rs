@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-const MAGIC: &[u8; 8] = b"DAONAT04";
+pub(crate) const MAGIC: &[u8; 8] = b"DAONAT05";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 // Includes two bounded lists of world objects and escaped labels in a crowded area.
 const SNAP_LIMIT: usize = 384 * 1024;
@@ -95,7 +95,7 @@ impl Host {
         Self::listen(socket, invite, save)
     }
 
-    fn listen(socket: TcpListener, invite: Invite, save: Vec<u8>) -> io::Result<Self> {
+    pub(crate) fn listen(socket: TcpListener, invite: Invite, save: Vec<u8>) -> io::Result<Self> {
         if !save_valid(&save) {
             return Err(bad("Expected a Dragon Age PC save under 64 MiB"));
         }
@@ -347,7 +347,7 @@ impl Client {
         Self::open(invite, local, PORT)
     }
 
-    fn open(invite: &Invite, local: Ipv4Addr, port: u16) -> io::Result<(Self, u32, Vec<u8>)> {
+    pub(crate) fn open(invite: &Invite, local: Ipv4Addr, port: u16) -> io::Result<(Self, u32, Vec<u8>)> {
         let mut s = TcpStream::connect_timeout(&SocketAddr::from((invite.ip, port)), TIMEOUT)?;
         if s.local_addr()?.ip() != IpAddr::V4(local) {
             return Err(bad("Connection did not use the expected private interface"));

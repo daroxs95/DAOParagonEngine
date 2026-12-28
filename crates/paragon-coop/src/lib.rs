@@ -151,9 +151,21 @@ impl GearAction {
     }
 }
 
+/// The outcome of the host's native inventory operation. A full pack may
+/// still accept a stack, so only the engine that tried the move can decide.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquipmentResult {
+    pub done: bool,
+    pub sound_row: Option<u8>,
+    pub flash_full: bool,
+}
+
 #[derive(Debug, Copy, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
+    /// Correlates a guest equipment request with its result, independently
+    /// of the connection's packet sequence. Zero for untracked controls.
     pub seq: u32,
     pub x: f32,
     pub y: f32,
@@ -305,6 +317,7 @@ impl Controls {
         input.pick = action.pick;
         // Simultaneous local presses resolve to one action before serialization.
         input.gear = action.gear.filter(|_| input.pick.is_none());
+        input.seq = if input.gear.is_some() { action.seq } else { 0 };
         input.ability = action.ability && input.pick.is_none() && input.gear.is_none();
         input.force_self = input.ability && action.force_self;
         input.slot = action.slot.filter(|_| input.ability);

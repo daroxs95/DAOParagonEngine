@@ -70,7 +70,7 @@ pub(super) fn open(world: &World) -> bool {
 pub(super) fn close(world: &mut World) {
     super::leveling::close(world);
     world.remove_resource::<Talent>();
-    let _ = super::gear::take(world, None);
+    super::gear::clear(world);
     if let Some(tree) = world.get_resource::<SharedTree>().cloned()
         && rules::has_rules(world)
         && open(world)
@@ -174,6 +174,9 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
             }
             true
         }
+        // Use the ordinary inventory handler, which routes the typed move
+        // to the owner of the campaign before it touches the local world.
+        "SelectedChar.EquipItem" | "SelectedChar.UnequipItem" => false,
         // Display hooks, tooltips, read-only inventory filters and book navigation.
         "PopGUIScreen"
         | "StartDragging"
@@ -279,7 +282,7 @@ mod tests {
             "SaveLoad.SaveGame 1",
             "GameModeController.PushGUIScreen SaveLoad",
             "GameModeController.PerformUseObject 1 2 3",
-            "GUI.SelectedChar.EquipItem 3 4",
+            "GUI.SelectedChar.DropItem 3",
             "ToggleFullScreenGUIMessage WorldMap",
             "SetFullScreenGUI LevelUp",
             "LoadModule Other",

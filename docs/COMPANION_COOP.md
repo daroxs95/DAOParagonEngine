@@ -19,9 +19,9 @@ Use a save in a playable area with the hero selected and at least one other livi
 
 Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. The launchers disable Paragon mods. No game files are included here.
 
-1. Connect the two machines to a private [Tailscale network](https://tailscale.com/download/windows) where they can see each other. Use the standard Windows installation. The guest must be able to reach TCP **39772** on the host's [Tailscale IPv4 address](https://tailscale.com/docs/concepts/tailscale-ip-addresses). Keep the port closed on the public internet. No port forwarding or web server is required.
-2. **Player 1** should back up the campaign and run **companion-host.exe**. Choose a numbered save. The host uses the real profile and can save progress. Leave the console open and share the entire private `DAO2:` invitation only with Player 2.
-3. **Player 2** runs **companion-join.exe**, pastes the code and presses Enter. The game opens and loads the host's save in a temporary profile. The host briefly holds the game while Player 2 loads. If the save was already paused, Player 1 can resume it.
+1. Player 1 opens **Multiplayer → Host Game**. Back up the campaign and pick a numbered save in the launcher. Press Enter for the latest save. The host plays on the real profile and can save progress.
+2. Share the entire private `DAO3:` invite with one trusted friend. Keep the launcher windows open throughout play.
+3. Player 2 opens **Multiplayer → Join Game**, pastes the invite and presses Enter. The game loads the host's save in a temporary profile. The host briefly waits while Player 2 loads. No VPN, service account, manual port forwarding or separate networking app is needed.
 4. If Player 2 disconnects while the host is still running the session, run the join launcher again with the current invitation. Starting a new host creates a new code. Loading another save requires a new session.
 
 ## Pausing and ending a session
@@ -34,7 +34,7 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 
 When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, choose **Multiplayer** from Player 1's title screen. Each new session starts with a fresh invite or fresh test profiles.
 
-**Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The protocol relies on the private network for encryption. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
+**Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The internet launchers use [iroh](https://docs.iroh.computer/concepts/nat-traversal) to make an encrypted connection. It can start through a relay and switch to a direct link between the two PCs. A peer can learn your IP. [Relays can see connection metadata](https://docs.iroh.computer/about/faq), including addresses and peer IDs. The [public relay service](https://docs.iroh.computer/add-a-relay) is for development and testing. Network restrictions and rate limits may cause delays or prevent a connection. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
 
 ## Controls
 
@@ -67,18 +67,20 @@ When the session ends, Player 2 sees **Session ended** for four seconds and the 
 
 ## What syncs
 
-The host runs AI, movement, combat and campaign scripts. On connection the guest loads the chosen save and maps host IDs onto matching local actors. While playing, the host sends positions, facing, health, stamina, combat state and animation information for the party and nearby creatures, up to 128 total. The guest sends bounded control inputs. Both directions use TCP at about 30 updates per second. Stale movement expires. Each checkpoint starts a fresh sequence of inputs.
+The host runs AI, movement, combat and campaign scripts. On connection the guest loads the chosen save and maps host IDs onto matching local actors. While playing, the host sends positions, facing, health, stamina, combat state and animation information for the party and nearby creatures, up to 128 total. The guest sends bounded control inputs. The game sends about 30 updates per second. The launchers carry the local game traffic between PCs over an encrypted stream. Stale movement expires. Each checkpoint starts a fresh sequence of inputs.
 
 Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the host requests a refresh while both players are in play. This reloads the guest's view and briefly pauses the host. It keeps the guest's camera angle and returns them to their chosen companion if the companion is still eligible. Use it if doors, new creatures or local scenery differ. Live quest changes, conversations, cutscenes, spawned objects, visual effects and audio cues are incomplete. Long sessions, travel between areas and internet latency need more testing. Save into a separate slot.
 
 ## Troubleshooting
 
+- **An item stayed equipped after loading.** Check the shared backpack counter. At 80/80, for example, a belt has nowhere to go. The host checks whether the item fits and Player 2 gets the original inventory flash when the backpack refuses it. Free a slot, select the wearer and try again. Wait for the change to finish and check the item is in the backpack before Player 1 saves. Loading a save ends the connection. In Test on One PC, the host's test saves last only until the test closes.
 - **Cannot switch or no available character.** Focus the Player 2 window, close local screens and cancel any targeting cursor. Have Player 1 select just one character. Choose another active, living, controllable member in the same area.
 - **Space attacks or shows an enemy message.** Close both games and launch both from the updated folder. Older builds assigned an attack to Space. The updated build uses Space for tactical pause. During menus, dialogue, loading and cutscenes, wait for normal play to resume.
 
 - **No saves.** Check `Documents\BioWare\Dragon Age\Characters\<character>\Saves\<slot>` for a PC .das file under 64 MiB. The host lists saves newest first.
 - **Game files missing.** Set `$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'` in PowerShell, replacing the example with your installation folder, then start the launcher in that shell.
-- **Connection failed.** Check that both Tailscale clients are connected and the host appears in the guest's peer list. Confirm private-network access to TCP 39772 and paste the full current invite. Only one guest can occupy the seat. The local test requires no network setup.
+- **Connection failed.** Check that both players have the same build and that the host is still running. Paste the entire current invite and keep both launchers open. Only one guest can join. A network that blocks the relay or UDP may delay or prevent a connection. Leave port 39772 closed to the public internet.
+- **Optional private network.** The previous Tailscale mode is available with `companion-host.exe --tailscale`. Use the matching `DAO2:` invitation on the same private network. The regular Host Game option uses `DAO3:`.
 - **The guest fails to load.** Check both builds and DLC, then start a fresh session in a quiet area. If the two-window test is slow, running twice on one PC may exceed the available graphics memory.
 - **Separate launchers on one PC.** For a manual loopback test use `.\companion-host.exe --local` and paste its code into `companion-join.exe`. This mode uses the host's actual profile. Use `--pair` for disposable saves.
 
@@ -88,8 +90,9 @@ Follow the prerequisites in `dev/BUILD.md`. In PowerShell from the repository ro
 
 ```powershell
 .\tools\build.ps1 build --release --locked --features paragon/coop -p paragon -p paragon-coop
-.\tools\build.ps1 test --locked -p paragon-coop
+.\tools\build.ps1 build --release --locked --features internet -p paragon-coop --bins
+.\tools\build.ps1 test --locked --features internet -p paragon-coop
 .\tools\build.ps1 test --locked --lib -p paragon-engine --features coop coop::
 ```
 
-Place the three release EXEs and `tools\Test two games.cmd` together. The game runs solo when opened directly. The co-op build does not enable the separate Bevy remote control feature.
+Build the internet launchers last. Place the three release EXEs and `tools\Test two games.cmd` together. The game runs solo when opened directly. The co-op build does not enable the separate Bevy remote control feature.

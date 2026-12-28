@@ -41,7 +41,7 @@ pub(crate) fn numeric_args(args: &str) -> impl Iterator<Item = i64> {
 /// the movie sends it (a hook, [`Lend`]) or, for one sent where nothing was lent, with the frame's messages
 /// (`actions`). What needs the Bevy side (the paperdoll's stage, the dialogue's input) is not here and is
 /// queued.
-pub(super) fn dispatch(cx: &mut Cx, message: &str) -> bool {
+pub(crate) fn dispatch(cx: &mut Cx, message: &str) -> bool {
     #[cfg(feature = "coop")]
     if cx
         .world

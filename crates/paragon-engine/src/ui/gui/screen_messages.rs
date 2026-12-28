@@ -8,7 +8,7 @@ use paragon_core::gui::full_screen::{Screen, Toggled};
 use paragon_core::gui::tree::Invoke;
 
 mod chains;
-mod inventory;
+pub(crate) mod inventory;
 mod keys;
 mod levelup;
 mod navigation;

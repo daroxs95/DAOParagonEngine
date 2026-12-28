@@ -2,7 +2,7 @@
 //! renders a local world and submits only the controls of an eligible party member.
 pub(crate) mod controls;
 #[cfg(feature = "gui")]
-mod gear;
+pub(crate) mod gear;
 #[cfg(feature = "gui")]
 pub(crate) mod leveling;
 #[cfg(feature = "gui")]
@@ -113,6 +113,7 @@ struct Hosting {
     initial: bool,
     held: bool,
     refresh_after: Option<Instant>,
+    equipment: Option<(u32, paragon_coop::EquipmentResult)>,
     trace: Trace,
 }
 
@@ -155,6 +156,7 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
                 initial: true,
                 held: false,
                 refresh_after: None,
+                equipment: None,
                 trace: Trace::new(),
             });
             app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
@@ -308,6 +310,7 @@ fn host_frame(world: &mut World) {
                     }
                     session.initial = true;
                     session.refresh_after = None;
+                    session.equipment = None;
                     session.last = None;
                 }
                 Err(e) => {
@@ -322,6 +325,7 @@ fn host_frame(world: &mut World) {
     let current = packet.map(|(id, _)| id);
     if session.connection != current {
         session.refresh_after = None;
+        session.equipment = None;
         party::drive(world, None);
         session.connection = current;
         session.last = None;
@@ -366,16 +370,35 @@ fn host_frame(world: &mut World) {
     // Let both writes from a drag arrive before refreshing the guest's save.
     // Never carry an item or level request across a change of actor or epoch.
     #[cfg(feature = "gui")]
-    if let Some(action) = input.gear
-        && let Some(actor) = guest.actor
-        && (!guest.paused || guest.tactical_pause)
-        && input.caster == Some(actor)
-        && !input.next
-        && input.companion.is_none()
-    {
-        let changed = gear::apply(world, actor, action);
+    if let Some(action) = input.gear {
+        let result = if let Some(actor) = guest.actor
+            && (!guest.paused || guest.tactical_pause)
+            && input.caster == Some(actor)
+            && !input.next
+            && input.companion.is_none()
+        {
+            gear::apply(world, actor, action)
+        } else {
+            Default::default()
+        };
+        if input.seq != 0
+            && matches!(
+                action,
+                paragon_coop::GearAction::Equip { .. } | paragon_coop::GearAction::Unequip { .. }
+            )
+        {
+            session.equipment = Some((
+                input.seq,
+                paragon_coop::EquipmentResult {
+                    done: result.done,
+                    sound_row: result.sound_row.and_then(|row| row.try_into().ok()),
+                    flash_full: result.flash_full,
+                },
+            ));
+        }
+        let changed = result.done;
         if session.trace.enabled {
-            eprintln!("NATIVE gear action {action:?} accepted={changed}");
+            eprintln!("NATIVE gear action {action:?} accepted={changed} result={result:?}");
         }
         if changed
             || matches!(
@@ -396,6 +419,7 @@ fn host_frame(world: &mut World) {
             Snapshot::default()
         };
         state.tactical_pause = state.actor.is_some() && guest.tactical_pause;
+        state.equipment = session.equipment;
         if state.accepts_input() {
             state.aim = guest.aim;
         }
@@ -486,12 +510,7 @@ fn pending_edit(world: &mut World, state: &Snapshot) -> Option<Input> {
     let actor = rules::has_rules(world)
         .then(|| paragon_core::game::party::selection::controlled(rules::rules(world).party_state()))
         .filter(|&local| state.accepts_input() && replica::host_id(world, local) == state.actor);
-    let action = gear::take(world, actor)?;
-    Some(Input {
-        gear: Some(action),
-        caster: state.actor,
-        ..Input::default()
-    })
+    gear::request(world, actor, state)
 }
 
 fn guest_frame(world: &mut World) {
@@ -532,8 +551,9 @@ fn guest_frame(world: &mut World) {
             controls::sample(world, false);
             sampled = true;
             input = Some(pending_edit(world, &state).unwrap_or_default());
-            label = "Esc to return".into();
-            status::show(world, "");
+            let feedback = gear::feedback(world);
+            label = feedback.unwrap_or("Esc to return").into();
+            status::show(world, feedback.unwrap_or(""));
         }
         GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
             let actor = match replica::apply(world, &state) {
@@ -570,10 +590,14 @@ fn guest_frame(world: &mut World) {
             } else {
                 "Waiting for a companion".into()
             };
+            #[cfg(feature = "gui")]
+            let feedback = gear::feedback(world);
+            #[cfg(not(feature = "gui"))]
+            let feedback: Option<&str> = None;
             status::show(
                 world,
                 if playable && state.message.is_empty() {
-                    ""
+                    feedback.unwrap_or("")
                 } else {
                     &label
                 },

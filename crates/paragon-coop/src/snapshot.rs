@@ -11,6 +11,8 @@ pub struct Snapshot {
     pub area_tag: String,
     /// Host ID, resolved to a local active companion by the guest.
     pub actor: Option<u32>,
+    /// Most recent equipment request and its authoritative outcome.
+    pub equipment: Option<(u32, super::EquipmentResult)>,
     /// Host-issued targeting generation and the ability to aim on the guest's own cursor.
     pub aim: Option<(u32, i32)>,
     /// Active timers for this actor only, keyed by ability and item tag. Both times are in seconds.
@@ -133,6 +135,13 @@ impl Snapshot {
     /// A disconnected or loading host may send an empty snapshot without a controlled actor.
     pub fn valid(&self) -> bool {
         if self.units.len() > Self::MAX_UNITS
+            || self.equipment.is_some_and(|(seq, result)| {
+                seq == 0
+                    || (result.done && result.flash_full)
+                    || result
+                        .sound_row
+                        .is_some_and(|row| !matches!(row, 0x0e | 0x11 | 0x13..=0x1c | 0x4e | 0x4f))
+            })
             || self.props.len() > Self::MAX_PROPS
             || !label(&self.area_tag, 192)
             || !label(&self.message, 512)
