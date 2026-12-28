@@ -337,7 +337,7 @@ fn defined_character_id(tag: &Tag<'_>) -> Option<CharacterId> {
     })
 }
 
-fn max_character_id(tags: &[Tag<'_>]) -> CharacterId {
+pub(crate) fn max_character_id(tags: &[Tag<'_>]) -> CharacterId {
     let mut max_id = 0u16;
     for tag in tags {
         if let Some(id) = defined_character_id(tag) {

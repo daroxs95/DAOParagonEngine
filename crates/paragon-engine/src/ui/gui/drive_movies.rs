@@ -1916,14 +1916,6 @@ const START_MENU_BUTTONS: &[&str] = &[
     "QuitButton",
     #[cfg(feature = "coop")]
     "MultiplayerButton",
-    #[cfg(feature = "coop")]
-    "CoopHostButton",
-    #[cfg(feature = "coop")]
-    "CoopJoinButton",
-    #[cfg(feature = "coop")]
-    "CoopPairButton",
-    #[cfg(feature = "coop")]
-    "CoopBackButton",
 ];
 const NEW_GAME_BUTTON_NAMES: [&str; 2] = ["GameButton0_mc", "GameButton1_mc"];
 

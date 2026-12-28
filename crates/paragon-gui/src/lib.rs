@@ -13,6 +13,8 @@ pub mod input;
 pub mod keys;
 #[cfg(feature = "ruffle")]
 pub mod layers;
+#[cfg(feature = "ruffle")]
+pub mod lobby_skin;
 pub mod options_movie;
 pub mod patch;
 #[cfg(feature = "ruffle")]

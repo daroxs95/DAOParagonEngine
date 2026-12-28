@@ -4,12 +4,14 @@ Both players run the same Windows x64 build of **paragon.exe**. Each PC renders 
 
 ## Start from the game
 
-Open **paragon.exe** and choose **Multiplayer**. Use **Host Game** for a campaign, **Find Game** for the lobby browser, or **Test on One PC** for two temporary games. Use the same build on both PCs and keep all three executables together. The game starts the networking helpers in the background. Hosting keeps the current game window open. Joining a friend and testing on one PC launch separate games with temporary profiles.
+Open **paragon.exe** and choose **Multiplayer**. The **Host Game** tab opens first. Select a row to see the campaign details on the right, then choose **Open Lobby**. Use **Find Game** to browse sessions or **Test on One PC** to try both players locally. Use the same build on both PCs and keep all three executables together. The game starts the networking helpers in the background. Hosting keeps the current game window open. Joining a friend and testing on one PC launch separate games with temporary profiles.
+
+The Windows co-op build fits oversized startup resolutions into a 1920×1080 window while preserving the aspect ratio. This keeps graphics memory available when the world and interface load. The original resolution in DragonAge.ini stays intact. Use **Options → Video** to change resolution for this session. An explicit `PARAGON_SIZE` such as `1600,900` takes precedence at startup.
 
 ## Try both windows on one PC
 
 1. Open the **dist** folder in the checkout, or extract the Windows ZIP into its own folder. Keep all three EXE files together.
-2. Choose **Multiplayer → Test on One PC**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
+2. Choose **Multiplayer → Test on One PC → Start Test**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
 3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. With two or more companions free, drag a box around them with the left mouse button. Right-click the ground and check that both move on Player 1’s screen. Click the Player 1 window to drive the host.
 4. Quit Player 1 to the desktop and let Player 2 and the launcher close automatically. The launcher clears both temporary profiles on normal exit. This local test discards progress, mutes the second game and only uses loopback.
 
@@ -19,7 +21,7 @@ Use a save in a playable area with the hero selected and at least one other livi
 
 Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. If you have Paragon mods installed, start the host with `PARAGON_NO_MODS=1`. No game files are included here.
 
-1. Player 1 chooses **Multiplayer → Host Game**. Back up the campaign and pick a save. The newest saves appear first. Type part of a name to narrow the list, use **Backspace** to edit it or click **Next** to page through results. Choose **Open Lobby** to play on your real profile.
+1. Player 1 chooses **Multiplayer → Host Game**. Back up the campaign and pick a save. The newest saves appear first. Type part of a name to narrow the list, use **Backspace** to edit it or click **Next** and **Previous** to page through results. The campaign section shows the area, level and play time when the save has that information. Choose **Open Lobby** to play on your real profile.
 2. The normal loading screen opens in the same window. The lobby appears only once the selected save finishes loading and you enter play. Tell your friend the name on the in-game banner, for example **Raven 4821**. Anyone using the directory can see an open lobby and ask to join. A **LAN** label means that only local discovery is active.
 3. Player 2 opens **Multiplayer → Find Game**. Type part of the name or number to filter, or click **Refresh** to search again. Pick the matching name and choose **Request to Join**.
 4. Compare the four digits shown on both screens with your friend. Player 1 presses **Ctrl+Y** to approve the matching request or **Ctrl+N** to decline. The prompt expires after about 40 seconds. Only approve someone you trust. After approval, Player 2 receives a save copy in a temporary profile.
@@ -84,6 +86,7 @@ Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the
 - **Cannot switch or no available character.** Focus the Player 2 window, close local screens and cancel any targeting cursor. Have Player 1 select just one character. Choose another active, living, controllable member in the same area.
 - **Space attacks or shows an enemy message.** Close both games and launch both from the updated folder. Older builds assigned an attack to Space. The updated build uses Space for tactical pause. During menus, dialogue, loading and cutscenes, wait for normal play to resume.
 
+- **Slow after loading.** Try 1600×900 in **Options → Video**. Loading at 4K can exhaust graphics memory even before a friend joins. If the Windows game exits because of a Rust panic, look in `%LOCALAPPDATA%\Paragon\CrashReports` for the local stack trace. A graphics driver reset or external shutdown may leave no report.
 - **No saves.** Check `Documents\BioWare\Dragon Age\Characters\<character>\Saves\<slot>` for a PC .das file under 64 MiB. The host lists saves newest first.
 - **Game files missing.** Set `$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'` in PowerShell, replacing the example with your installation folder, then start the launcher in that shell.
 - **No lobby found.** Check that both players have the same build and that the host has finished loading. Clear the search and refresh. A full lobby is hidden. The browser also checks the local network via UDP 39773. Direct local connections use UDP 39775. Leave TCP 39772 closed to the public internet.

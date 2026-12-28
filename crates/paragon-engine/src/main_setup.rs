@@ -54,6 +54,9 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
     paragon_assets::set_campaign(&initial_campaign);
     let mut options = ui::options::load_from(settings.options_file.as_deref());
     let index = read_install(&game, &mut options, &settings)?;
+    // Apply the co-op startup budget after any language updates have been saved.
+    #[cfg(all(windows, feature = "coop"))]
+    window::fit_coop_startup(&mut options, settings.startup.window_size.as_deref());
     let warm = warm_up(index.clone());
     let (level, area) = read_area(&index, level, loaded.as_ref(), &settings);
     let materials = read_materials(&game, &settings)?;
@@ -81,7 +84,7 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
     // its world runs slow rather than leaping. Bevy's own cap is 0.25 s; TimePlugin keeps a Time<Virtual> already
     // there.
     app.insert_resource(frame::world_clock());
-    add_engine_plugins(&mut app);
+    add_engine_plugins(&mut app, &options);
     add_game_plugins(&mut app, &game);
     let settings = app.world().resource::<Settings>();
     let picture_stats =
@@ -133,6 +136,11 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
     #[cfg(feature = "gui")]
     if let Some(movies) = start.gui_movies(allow_return_to_menu) {
         app.add_plugins(ui::gui::GuiPlugin(movies));
+        #[cfg(all(windows, feature = "coop"))]
+        {
+            // Start the video menu from the same settings as the window and render target.
+            app.world().resource::<ui::gui::SharedTree>().lock().options = options;
+        }
         if allow_return_to_menu {
             app.world().resource::<ui::gui::SharedTree>().lock().front_end = 2;
         }

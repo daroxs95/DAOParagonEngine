@@ -13,13 +13,12 @@ use std::path::PathBuf;
 
 /// The engine's plugins and the window's: Bevy's (its audio left out, the log, the renderer on Vulkan, the
 /// main window), the diagnostics asked for, Bevy's picking switched off, and the platform's systems over the window.
-pub(super) fn add_engine_plugins(app: &mut App) {
+pub(super) fn add_engine_plugins(app: &mut App, options: &paragon_core::gui::panels::options::Options) {
     // PARAGON_FPS: the frame rate in the log, once a second; PARAGON_GPU: and each render pass's time on the GPU and
     // the CPU (Bevy's render diagnostics, which need the adapter's timestamp queries; the interface's own passes,
     // Ruffle's, are not among them).
     let settings = crate::settings::Settings::in_world(app.world());
-    let options = ui::options::load_from(settings.options_file.as_deref());
-    let startup_size = window_size(&options, settings.startup.window_size.as_deref());
+    let startup_size = window_size(options, settings.startup.window_size.as_deref());
     let gpu_diagnostics = settings.diagnostics.gpu;
     let background = settings.startup.background();
     if settings.diagnostics.fps || gpu_diagnostics {
@@ -113,7 +112,7 @@ pub(super) fn add_engine_plugins(app: &mut App) {
     if gpu_diagnostics {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
-    add_window_systems(app, &options, startup_size, background);
+    add_window_systems(app, options, startup_size, background);
 }
 
 fn custom_log_layers(app: &mut App) -> Option<bevy::log::BoxedLayer> {

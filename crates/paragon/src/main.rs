@@ -43,9 +43,46 @@ fn purge_mimalloc() {
     }
 }
 
+// A Windows GUI launch has no visible stderr. Keep the first panic's location
+// and stack locally, without recording payloads, lobby codes or environment values.
+#[cfg(all(windows, feature = "coop"))]
+fn install_crash_report() {
+    use std::{
+        backtrace::Backtrace,
+        io::Write,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(local).join("Paragon/CrashReports");
+    let prior = std::panic::take_hook();
+    let recorded = AtomicBool::new(false);
+    std::panic::set_hook(Box::new(move |info| {
+        if !recorded.swap(true, Ordering::Relaxed) {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let path = folder.join(format!("paragon-{time}-{}.txt", std::process::id()));
+            if std::fs::create_dir_all(&folder).is_ok()
+                && let Ok(mut file) = std::fs::File::create_new(path)
+            {
+                if let Some(at) = info.location() {
+                    let _ = writeln!(file, "Panic at {at}");
+                }
+                let _ = writeln!(file, "{}", Backtrace::force_capture());
+            }
+        }
+        prior(info);
+    }));
+}
+
 fn main() -> AppExit {
     configure_mimalloc();
     paragon_engine::paragon_assets::attach_parent_console();
+    #[cfg(all(windows, feature = "coop"))]
+    install_crash_report();
     match paragon_engine::build_app(&[]) {
         Ok(mut app) => app.run(),
         Err(e) => {
