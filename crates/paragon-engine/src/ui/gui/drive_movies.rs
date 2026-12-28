@@ -154,6 +154,8 @@ pub(super) struct Raw {
 pub(super) struct Kept {
     #[cfg(feature = "coop")]
     coop_hud: crate::coop::status::Hud,
+    #[cfg(feature = "coop")]
+    coop_title: crate::coop::title::Menu,
     pointer: Pointer,
     quickbar: quickbar::Hover,
     /// The GUI system's viewport cache, made with the system (`GUISystem::GUISystem` 0x00524240) on the first frame the
@@ -829,6 +831,10 @@ fn drive_movies(
     }
     // `Input::IsDown` of the three mouse inputs, in the manager's order (0x36 left, 0x37 middle, 0x38 right).
     let [left, right, middle] = pointer_buttons;
+    #[cfg(feature = "coop")]
+    let left = world
+        .get_resource::<crate::coop::controls::GuestControls>()
+        .map_or(left, |guest| guest.menu_mouse_down());
     let buttons = [left, middle, right];
     // The full-screen scenes closed since the last frame (`CloseScene` 0x00606650 → `GUISystem::CloseScreen`
     // 0x00523FF0): each movie is told below; a scene whose movie is not played has nothing to tell.
@@ -848,8 +854,9 @@ fn drive_movies(
     let mod_invokes = scaleform
         .as_ref()
         .map_or_default(paragon_plugin::gui::ModScaleform::drain_invokes);
-    // Guest buttons are withheld from the movies. Read the rolled-over quickbar icon
-    // on a click and let the host validate the requested slot on its current bar.
+    // Guest clicks can navigate local menus. Quickbar and portraits remain host requests.
+    #[cfg(feature = "coop")]
+    let guest_ui = world.contains_resource::<crate::coop::controls::GuestControls>();
     #[cfg(feature = "coop")]
     let mut guest_click = world
         .get_resource::<crate::coop::controls::GuestControls>()
@@ -1126,6 +1133,10 @@ fn drive_movies(
                 let Some(movie) = takes_input(movies, &keep.open, target) else {
                     continue;
                 };
+                #[cfg(feature = "coop")]
+                if guest_ui && !crate::coop::menus::interactive(&movie.name) {
+                    continue;
+                }
                 let Some(gui) = movie.gui.as_mut() else { continue };
                 keep.touched[target] = true;
                 gui.mouse_move(x, y);
@@ -1193,6 +1204,10 @@ fn drive_movies(
                     if let Some((movie, down)) = sync_call_target(movies, &keep.open, index, down)
                         && let Some(gui) = movie.gui.as_mut()
                     {
+                        #[cfg(feature = "coop")]
+                        if guest_ui && !crate::coop::menus::interactive(&movie.name) {
+                            continue;
+                        }
                         let before = (movie.held, movie.double);
                         sync_buttons(gui, &mut movie.held, &mut movie.double, down, (x, y));
                         if (movie.held, movie.double) != before {
@@ -1612,12 +1627,6 @@ fn drive_movies(
         true
     };
     drop(lending);
-    #[cfg(feature = "coop")]
-    if let Some(slot) = guest_click
-        && let Some(mut guest) = world.get_resource_mut::<crate::coop::controls::GuestControls>()
-    {
-        guest.clicked_slot = slot;
-    }
     ime_messages.clear();
     let ime_target = if stepped {
         active_ime_target(movies, &keep.open, keep.pointer.front())
@@ -1632,6 +1641,25 @@ fn drive_movies(
     sync_movie_textures(world, movies, &shared, view, loading_task, loading_cover);
     if stepped {
         updates::publish(world, movies, keep);
+        #[cfg(feature = "coop")]
+        if let Some(gui) = movies
+            .list
+            .iter_mut()
+            .enumerate()
+            .find(|(i, m)| m.name == "startmenu2" && keep.open[*i] && m.started)
+            .and_then(|(_, m)| m.gui.as_mut())
+        {
+            keep.coop_title.update(gui, world);
+        }
+        #[cfg(feature = "coop")]
+        if let Some(slot) = guest_click {
+            let portraits = keep
+                .pointer
+                .front()
+                .and_then(|i| movies.list.get(i))
+                .is_some_and(|movie| movie.name == "portraits");
+            crate::coop::controls::record_click(world, slot, portraits);
+        }
     }
 }
 
@@ -1875,7 +1903,7 @@ fn clip_is_rolled_over(gui: &mut Gui, clip: &str) -> bool {
     )
 }
 
-const START_MENU_BUTTONS: [&str; 10] = [
+const START_MENU_BUTTONS: &[&str] = &[
     "ResumeButton",
     "NewGameButton",
     "LoadGameButton",
@@ -1886,6 +1914,16 @@ const START_MENU_BUTTONS: [&str; 10] = [
     "PluginSettingsButton",
     "CreditsButton",
     "QuitButton",
+    #[cfg(feature = "coop")]
+    "MultiplayerButton",
+    #[cfg(feature = "coop")]
+    "CoopHostButton",
+    #[cfg(feature = "coop")]
+    "CoopJoinButton",
+    #[cfg(feature = "coop")]
+    "CoopPairButton",
+    #[cfg(feature = "coop")]
+    "CoopBackButton",
 ];
 const NEW_GAME_BUTTON_NAMES: [&str; 2] = ["GameButton0_mc", "GameButton1_mc"];
 

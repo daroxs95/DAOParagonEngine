@@ -3,9 +3,13 @@
 pub(crate) mod controls;
 #[cfg(feature = "gui")]
 mod menu_test;
+#[cfg(feature = "gui")]
+pub(crate) mod menus;
 pub(crate) mod party;
 pub(crate) mod replica;
 pub(crate) mod status;
+#[cfg(feature = "gui")]
+pub(crate) mod title;
 
 use crate::{
     frame::{InputDispatchSet, WorldPassSet},
@@ -343,10 +347,12 @@ fn host_frame(world: &mut World) {
             preferred: session.preferred,
             direction: Vec2::from_array(input.direction()),
             cycle: input.next,
+            companion: input.companion,
             cycle_enemy: input.cycle_enemy,
             attack: input.attack,
             ability: input.ability,
             slot: input.slot,
+            talent: input.talent,
         }),
     );
     session.preferred = guest.actor.or(session.preferred);
@@ -408,6 +414,8 @@ fn guest_frame(world: &mut World) {
     let update = guest.client.poll();
     if matches!(update, GuestUpdate::Offline) {
         eprintln!("Player 2 disconnected. Start the join launcher again to reconnect.");
+        #[cfg(feature = "gui")]
+        menus::close(world);
         replica::suspend(world);
         status::show(world, "Session ended");
         caption(world, "Player 2", "Session ended  |  Closing game");
@@ -419,6 +427,8 @@ fn guest_frame(world: &mut World) {
     let mut sampled = false;
     match update {
         GuestUpdate::Checkpoint(epoch, bytes) => {
+            #[cfg(feature = "gui")]
+            menus::close(world);
             if guest.orbit.is_none() {
                 guest.orbit = world
                     .get_resource::<crate::camera::GameCamera>()
@@ -426,6 +436,15 @@ fn guest_frame(world: &mut World) {
                     .map(|c| (c.yaw(), c.rig.measured_pitch(), c.controller.setting()));
             }
             guest.pending = Some((epoch, bytes));
+        }
+        #[cfg(feature = "gui")]
+        GuestUpdate::World(_) if guest.pending.is_none() && menus::open(world) => {
+            // A guest can read the local book without giving up the seat or pausing the host.
+            controls::sample(world, false);
+            sampled = true;
+            input = Some(Input::default());
+            label = "Local menu  ·  Esc to return  ·  Game continues".into();
+            status::show(world, "");
         }
         GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
             let actor = match replica::apply(world, &state) {
@@ -446,13 +465,15 @@ fn guest_frame(world: &mut World) {
                 camera.set_view(Some(yaw), Some(pitch), Some(zoom));
             }
             let keys = controls::sample(world, playable);
+            #[cfg(feature = "gui")]
+            let keys = menus::take_talent(world, actor.filter(|_| playable), keys);
             sampled = true;
             // A neutral packet is also the acknowledgement that this save finished loading.
             input = Some(if playable { keys } else { Input::default() });
             label = if !state.message.is_empty() {
                 state.message.clone()
             } else if playable {
-                "WASD move  ·  Q/E rotate  ·  Tab switch  ·  T target  ·  Space attack  ·  R ability".into()
+                "Tab switch  ·  T target  ·  1–0 ability  ·  P talents  ·  M map  ·  Esc menu".into()
             } else {
                 "Waiting for a companion".into()
             };

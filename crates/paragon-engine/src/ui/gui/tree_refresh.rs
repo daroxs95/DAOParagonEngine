@@ -213,6 +213,10 @@ pub(super) fn refresh_tree(
     tree.survival_skill = w.tracking().survival.rank;
     tree.mapview.pending_target = pending_target_view(w, under_cursor.as_deref(), &talks);
     tree.saving_enabled = paragon_core::save::ask::saving_enabled(w);
+    #[cfg(feature = "coop")]
+    if world.contains_resource::<crate::coop::controls::GuestControls>() {
+        tree.saving_enabled = false;
+    }
     tree.completion = w.interface().completion;
     tree.loading_up = load_screen.up;
     if tree.loading_text != load_screen.text {

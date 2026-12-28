@@ -272,6 +272,24 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
         }
         return;
     }
+    // The guest still needs the mode switch at the head of the frame to enter
+    // and leave its local book and Escape menu. Run only the head while the GUI
+    // owns the frame, never a second campaign simulation behind those screens.
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if world.contains_resource::<crate::coop::controls::GuestControls>() {
+        let modes = rules::rules(world).game_mode_controller();
+        use paragon_core::gui::GameMode;
+        if modes.mode() == GameMode::Gui
+            || (modes.mode().is_explore_or_combat()
+                && modes.requests().iter().any(|request| request.mode == GameMode::Gui))
+        {
+            let run = begin(world);
+            if let Some(switch) = run.switched() {
+                crate::modes::publish_switch(world, switch);
+            }
+            return;
+        }
+    }
     // A native guest draws the last authoritative frame. Leave the regular loading path above intact.
     #[cfg(feature = "coop")]
     if crate::coop::replica::present(world) {

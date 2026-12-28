@@ -42,6 +42,15 @@ pub(crate) fn numeric_args(args: &str) -> impl Iterator<Item = i64> {
 /// (`actions`). What needs the Bevy side (the paperdoll's stage, the dialogue's input) is not here and is
 /// queued.
 pub(super) fn dispatch(cx: &mut Cx, message: &str) -> bool {
+    #[cfg(feature = "coop")]
+    if cx
+        .world
+        .ecs()
+        .contains_resource::<crate::coop::controls::GuestControls>()
+        && crate::coop::menus::consume(cx.world, cx.tree, message)
+    {
+        return true;
+    }
     // The movie counts the seeded characters on the very next line. Only the stage's
     // paperdoll messages need to wait for `actions`.
     if message.starts_with("Paperdoll.")

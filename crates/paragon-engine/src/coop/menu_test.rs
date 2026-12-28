@@ -16,6 +16,10 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
         return;
     }
     let desktop = match std::env::var("PARAGON_COOP_TEST_MENU").as_deref() {
+        Ok("guest" | "pointer") if matches!(mode, Mode::Guest(..)) => {
+            app.add_systems(Last, capture_book);
+            return;
+        }
         Ok("desktop") => true,
         Ok("return") => false,
         _ => return,
@@ -46,6 +50,55 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
                 step += 1;
             });
         }
+    }
+}
+
+/// Hit the native HUD on the 960 x 540 two-window test fixture. This only
+/// changes the guest's simulated pointer, never the operating system cursor.
+pub(super) fn pointer(elapsed: f32, commands: &mut Commands, buttons: &mut ButtonInput<MouseButton>) {
+    let mut down = false;
+    for (at, x, y) in [
+        (7., 30., 148.),    // third portrait
+        (9., 67., 528.),    // third quickbar slot
+        (11., 498., 10.),   // map
+        (14.5, 700., 102.), // close map
+        (16., 415., 10.),   // spells / talents
+    ] {
+        if (at - 0.6..at + 0.65).contains(&elapsed) {
+            commands.queue(move |world: &mut World| {
+                world
+                    .resource_mut::<crate::ui::gui::remote_hooks::GuiInput>()
+                    .point(x, y);
+            });
+            down = (at..at + 0.25).contains(&elapsed);
+        }
+    }
+    if down {
+        buttons.press(MouseButton::Left);
+    } else {
+        buttons.release(MouseButton::Left);
+    }
+}
+
+fn capture_book(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    tree: Res<SharedTree>,
+    mut state: Local<(Screen, Option<Instant>)>,
+) {
+    let Some((path, _)) = &settings.startup.screenshot else {
+        return;
+    };
+    let screen = tree.lock().top();
+    if state.0 != screen {
+        eprintln!("NATIVE guest screen {screen:?}");
+        *state = (screen, Some(Instant::now()));
+    }
+    if screen != Screen::None && state.1.is_some_and(|at| at.elapsed().as_secs_f32() > 1.8) {
+        state.1 = None;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(format!("{path}-{screen:?}.png")));
     }
 }
 

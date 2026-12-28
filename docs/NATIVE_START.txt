@@ -2,7 +2,10 @@ PARAGON  /  NATIVE COMPANION CO-OP
 Windows x64  |  Experimental
 
 Both PCs need Dragon Age Origins installed with matching DLC. Keep the three
-EXE files together. Open paragon.exe directly for solo play.
+EXE files together. Update both PCs to this build before connecting.
+Open paragon.exe and choose Multiplayer on the title screen.
+Host Game and Join Game open the matching launcher for the save or invite.
+Test on One PC opens both games using disposable profiles.
 
 TRY IT HERE
 Double-click "Test two games.cmd". This starts two copies of the game with
@@ -23,16 +26,22 @@ separate slot. Guest profiles are temporary.
 
 PLAYER 2
 WASD moves. Q/E or right-drag rotates. Scroll zooms. Tab cycles companions.
+F1 to F4 or a portrait click requests that party member. The hero and
+anyone Player 1 has selected are reserved. Switch during active play.
 T cycles detected enemies. Space attacks the selected or nearest enemy.
-R requests an offensive ability.
-1 through 0 request individual offensive quickbar slots.
+R requests an offensive ability. 1 through 0 use individual quickbar slots.
+Self-targeted abilities can work outside combat. Offensive abilities need
+a living enemy detected within 25 m. Ally-only and ground aiming are limited.
+M opens the map, P talents or spells, K skills, C character record,
+I inventory and J journal. Esc goes back or opens the local menu.
+Browsing does not pause Player 1. Player 1 manages equipment and saves.
 
 PLAYER 1
 Select just the hero to let Player 2 take an active companion.
 Ctrl+Shift+F11 refreshes the guest's view. Ctrl+Shift+F12 switches to solo.
 
 PAUSING AND EXITING
-Open the pause menu with Esc. Resume to keep playing together.
+Player 1 can pause both games with Esc. Resume to keep playing together.
 Returning to the main menu ends co-op and leaves Player 1 at the title
 screen. Quitting to desktop closes Player 1. In either case Player 2 sees
 "Session ended" for four seconds and then closes automatically.

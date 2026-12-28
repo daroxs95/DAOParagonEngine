@@ -6,6 +6,7 @@ use paragon_core::{
     ai::in_way::FLAG_FOLLOW,
     game::{
         Game,
+        abilities::{gate, held::AbilityType},
         combat::{self, HEALTH, ability},
         commands::{CommandData, Location, MOVE_TO_LOCATION},
         effects::{FLAG_DISABLE_COMBAT, FLAG_DISABLE_INPUT, FLAG_MOVEMENT_DISABLED, queries::effects_flags},
@@ -37,10 +38,12 @@ pub(super) struct GuestInput {
     /// Camera-relative keys already rotated into game XY. Never a position supplied by a peer.
     pub direction: Vec2,
     pub cycle: bool,
+    pub companion: Option<u8>,
     pub cycle_enemy: bool,
     pub attack: bool,
     pub ability: bool,
     pub slot: Option<u8>,
+    pub talent: Option<i32>,
 }
 
 #[derive(Clone, Default)]
@@ -118,6 +121,25 @@ fn choose(w: &Rules, area: u32, previous: Option<u32>, cycle: bool) -> Option<u3
         .find(|&id| available(w, id, area))
 }
 
+/// Resolve the same party bar as the native portrait strip, then check ownership here.
+fn requested_companion(w: &Rules, area: u32, slot: u8) -> Result<u32, &'static str> {
+    let bar = paragon_core::game::party::party_bar::party_bar(w);
+    let Some(&id) = slot.checked_sub(1).and_then(|i| bar.members.get(usize::from(i))) else {
+        return Err("Party slot is empty");
+    };
+    if id == w.hero() {
+        return Err("Player 1 controls the hero");
+    }
+    let party = w.party_state();
+    if id == selection::controlled(party) || party.selection.ids().contains(&id) {
+        return Err("Selected by Player 1");
+    }
+    if !party.membership.active().contains(&id) || !available(w, id, area) {
+        return Err("Companion unavailable");
+    }
+    Ok(id)
+}
+
 fn nearest_enemy(w: &Rules, actor: u32) -> Option<u32> {
     cycle_hostile(w, actor, w.creature(actor)?.perception.perceived(), None)
 }
@@ -158,33 +180,89 @@ fn refresh_target(w: &Rules, actor: u32, previous: Option<u32>, cycle: bool) -> 
     }
 }
 
-/// Choose the first offensive talent or spell on the companion's current bar. Never accept
-/// arbitrary actions or grant new abilities, spend inventory or change the host's targeting mode.
-fn quick_ability(w: &Rules, data: &dyn Data, actor: u32, requested: Option<u8>) -> Option<(i32, i32)> {
-    let bar = w.interface().quickbars.get(&actor)?;
-    bar.slots.iter().find_map(|(&(page, slot), item)| {
-        let id = item.ability;
-        (page == bar.current
-            && requested.is_none_or(|key| (1..=10).contains(&key) && slot == i32::from(key) - 1)
-            && !item.is_item()
-            && id > 0
-            && w.abilities(actor).is_some_and(|abilities| abilities.holds(id))
-            && matches!(abi_base::ability_type(data, id), Some(1 | 2))
-            && abi_base::target_type(data, id).is_some_and(|mask| mask & ability::TARGET_HOSTILE != 0)
-            && abi_base::process_with_event(data, id) == 0)
-            .then_some((slot, id))
-    })
+struct GuestAbility {
+    slot: Option<i32>,
+    id: i32,
+    mask: i32,
 }
 
-fn act(game: &mut Game<'_>, actor: u32, locked: Option<u32>, skill: bool, requested: Option<u8>) -> &'static str {
+/// Resolve the request against the host's learned spells and talents only. A book
+/// entry need not be slotted, but cannot select an item, passive or scripted action.
+fn learned_ability(
+    w: &Rules,
+    data: &dyn Data,
+    actor: u32,
+    id: i32,
+    slot: Option<i32>,
+) -> Result<GuestAbility, &'static str> {
+    if id <= 0 {
+        return Err("Ability unavailable");
+    }
+    let kind = match abi_base::ability_type(data, id) {
+        Some(1) => AbilityType::Talent,
+        Some(2) => AbilityType::Spell,
+        Some(ability::ITEM_TYPE) => return Err("Guest cannot use items"),
+        _ => return Err("Unsupported ability"),
+    };
+    if !w.abilities(actor).is_some_and(|a| a.of_type(kind).contains(&id)) {
+        return Err("Ability unavailable");
+    }
+    if abi_base::process_with_event(data, id) != 0 {
+        return Err("Unsupported ability");
+    }
+    match abi_base::use_type(data, id) {
+        Some(1 | 2 | 4) => {}
+        Some(3) => return Err("Passive ability"),
+        _ => return Err("Unsupported ability"),
+    }
+    let mask = abi_base::target_type(data, id).unwrap_or_default();
+    Ok(GuestAbility { slot, id, mask })
+}
+
+/// An explicit slot may be a self spell or a sustained ability. R is always offensive.
+/// Only accept a known talent or spell from this companion's current bar on the host.
+fn quick_ability(w: &Rules, data: &dyn Data, actor: u32, requested: Option<u8>) -> Result<GuestAbility, &'static str> {
+    let bar = w.interface().quickbars.get(&actor).ok_or("No quickbar available")?;
+    let read = |slot: i32, item: &quickbar::QuickSlot| {
+        if item.is_item() {
+            return Err("Guest cannot use items");
+        }
+        learned_ability(w, data, actor, item.ability, Some(slot))
+    };
+    if let Some(key) = requested {
+        if !(1..=10).contains(&key) {
+            return Err("Invalid quickbar slot");
+        }
+        let slot = i32::from(key) - 1;
+        return read(slot, bar.slots.get(&(bar.current, slot)).ok_or("Empty quickbar slot")?);
+    }
+    bar.slots
+        .range((bar.current, 0)..(bar.current, quickbar::QUICKSLOTS))
+        .filter_map(|(&(_, slot), item)| read(slot, item).ok())
+        .find(|a| a.mask & ability::TARGET_HOSTILE != 0)
+        .ok_or("No offensive ability slotted")
+}
+
+fn act(
+    game: &mut Game<'_>,
+    actor: u32,
+    locked: Option<u32>,
+    skill: bool,
+    requested: Option<u8>,
+    talent: Option<i32>,
+) -> &'static str {
+    if talent.is_some_and(|id| !skill || requested.is_some() || !(1..=paragon_coop::MAX_TALENT_ID).contains(&id)) {
+        return "Invalid ability request";
+    }
     let flags = effects_flags(game.world, game.tables, actor);
     if flags & FLAG_DISABLE_INPUT != 0 || (!skill && flags & FLAG_DISABLE_COMBAT != 0) {
         return "Cannot act right now";
     }
-    let Some(target) = locked.or_else(|| nearest_enemy(game.world, actor)) else {
-        return "No enemy detected within 25 m";
-    };
+    let enemy = || locked.or_else(|| nearest_enemy(game.world, actor));
     if !skill {
+        let Some(target) = enemy() else {
+            return "No enemy detected within 25 m";
+        };
         GuestControlled::attack(game, actor, target);
         return if locked.is_some() {
             "Attacking selected enemy"
@@ -192,19 +270,53 @@ fn act(game: &mut Game<'_>, actor: u32, locked: Option<u32>, skill: bool, reques
             "Attacking nearest enemy"
         };
     }
-    let Some((slot, id)) = quick_ability(game.world, game.tables, actor, requested) else {
-        return if requested.is_some() {
-            "Choose an offensive ability"
-        } else {
-            "No offensive ability slotted"
-        };
+    let choice = match talent {
+        Some(id) => learned_ability(game.world, game.tables, actor, id, None),
+        None => quick_ability(game.world, game.tables, actor, requested),
     };
-    let mask = abi_base::target_type(game.tables, id).unwrap_or_default();
-    if !ability::target_valid(game.world, actor, target, mask) || quickbar::quickslot_usable(game, actor, slot).is_err()
-    {
+    let GuestAbility { slot, id, mask } = match choice {
+        Ok(ability) => ability,
+        Err(message) => return message,
+    };
+    // Using a sustained mode a second time asks its script to switch it off.
+    // That order needs no enemy, even when the initial cast needed one.
+    let switching_off = game.world.creature(actor).is_some_and(|c| c.modal.contains(&id));
+    let target = if switching_off {
+        actor
+    } else if mask & ability::TARGET_HOSTILE != 0 {
+        let Some(target) = enemy() else {
+            return "No enemy detected within 25 m";
+        };
+        target
+    } else if mask & ability::TARGET_SELF != 0 {
+        actor
+    } else if mask & ability::TARGET_FRIENDLY != 0 {
+        return "Requires another ally";
+    } else if mask & ability::TARGET_GROUND != 0 {
+        return "Requires a ground target";
+    } else {
+        return "Unsupported target type";
+    };
+    if !switching_off && !ability::target_valid(game.world, actor, target, mask) {
+        return "Invalid ability target";
+    }
+    let usable = match slot {
+        Some(slot) => quickbar::quickslot_usable(game, actor, slot).is_ok(),
+        None => gate::can_use_ability(game, actor, id, None).is_ok(),
+    };
+    if !usable {
+        if game
+            .world
+            .abilities(actor)
+            .is_some_and(|a| a.cooldowns().remaining(id, "") > 0.0)
+        {
+            return "Ability on cooldown";
+        }
         return "Ability unavailable";
     }
     match explore_actions::use_ability(game, id, actor, OBJECT_INVALID, target, None) {
+        explore_actions::AbilityOrder::ModeOff => "Switching off ability",
+        explore_actions::AbilityOrder::Queued if target == actor => "Casting on self",
         explore_actions::AbilityOrder::Queued => "Ability queued",
         _ => "Ability unavailable",
     }
@@ -271,7 +383,14 @@ fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
         stop(world, seat);
         seat.wait_for_neutral = direction.is_some();
         let result = rules::with_game(world, |f| {
-            act(&mut f.game, seat.actor, seat.target, input.ability, input.slot)
+            act(
+                &mut f.game,
+                seat.actor,
+                seat.target,
+                input.ability,
+                input.slot,
+                input.talent,
+            )
         })
         .unwrap_or("Waiting for the game");
         seat.notice = Some((result, now + 1400));
@@ -371,8 +490,24 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         || world.get_resource::<Cutscenes>().is_some_and(|c| c.playing.is_some());
     let area = selection::get_controlled_creature_area(w);
     let old = previous.as_ref().map(|s| s.actor).or(input.preferred);
+    let mut blocked_switch = None;
     let next = area.and_then(|a| {
-        let id = choose(w, a, old, input.cycle && !paused)?;
+        let id = if let Some(slot) = input.companion.filter(|_| !paused) {
+            match requested_companion(w, a, slot) {
+                Ok(id) => id,
+                Err(reason) => {
+                    blocked_switch = Some(reason);
+                    choose(w, a, old, false)?
+                }
+            }
+        } else {
+            let cycle = input.cycle && !paused;
+            let id = choose(w, a, old, cycle)?;
+            if cycle && Some(id) == old {
+                blocked_switch = Some("No other companion available");
+            }
+            id
+        };
         Some((id, w.entity_of(id)?, a))
     });
     let changed = previous
@@ -413,6 +548,11 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         stop(world, &mut seat);
         seat.target = None;
         seat.notice = None;
+    } else if input.cycle || input.companion.is_some() {
+        // Never apply an attack or skill from the same packet to the wrong companion.
+        if let Some(reason) = blocked_switch {
+            seat.notice = Some((reason, rules::rules(world).world_ms() + 1800));
+        }
     } else if !changed {
         update(world, &mut seat, input);
     }
@@ -470,6 +610,45 @@ mod tests {
         assert!(guest_focus(&w).is_none());
         assert_eq!(w.party_state().selection.ids(), &[b, a]);
         assert_eq!(membership::members(&w), [hero, a, b]);
+    }
+
+    #[test]
+    fn portrait_switch_uses_native_slots_and_keeps_the_host_selection() {
+        let (mut w, hero, a, b) = party();
+        let press = |w: &mut Rules, slot| {
+            drive(
+                w.ecs_mut(),
+                Some(GuestInput {
+                    companion: Some(slot),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(tick(&mut w).actor, Some(a));
+        assert_eq!(press(&mut w, 3).actor, Some(b));
+        assert!(!GuestControlled::owns(&w, a));
+        assert!(GuestControlled::owns(&w, b));
+        assert_eq!(press(&mut w, 1).status, "Player 1 controls the hero");
+        assert_eq!(press(&mut w, 4).status, "Party slot is empty");
+        assert_eq!(tick(&mut w).actor, Some(b));
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
+        selection::set_selection(&mut w, a, false);
+        assert_eq!(press(&mut w, 2).status, "Selected by Player 1");
+        let cycle = GuestInput {
+            cycle: true,
+            ..Default::default()
+        };
+        assert_eq!(drive(w.ecs_mut(), Some(cycle)).status, "No other companion available");
+        assert_eq!(w.party_state().selection.ids(), &[a]);
+        selection::set_selection(&mut w, hero, false);
+        w.set_paused(true, true);
+        assert_eq!(press(&mut w, 2).actor, Some(b));
+        w.set_paused(false, true);
+        assert_eq!(tick(&mut w).actor, Some(b));
+        assert_eq!(press(&mut w, 2).actor, Some(a));
+        w.store_property(b, HEALTH, PropertyValue::Current, 0.0);
+        assert_eq!(press(&mut w, 3).status, "Companion unavailable");
+        assert_eq!(tick(&mut w).actor, Some(a));
     }
 
     #[test]
@@ -575,6 +754,135 @@ mod tests {
         );
         assert_eq!(changed.actor, Some(b));
         assert!(changed.target.is_none());
+    }
+
+    #[test]
+    fn guest_can_cast_on_self_without_an_enemy_and_without_changing_the_host() {
+        for id in [1, 2, 7] {
+            let (mut w, hero, actor, _) = party();
+            let mut game = ability_game(&mut w, actor);
+            assert_eq!(act(&mut game, actor, None, true, Some(id), None), "Casting on self");
+            let order = game.world.orders(actor).unwrap().commands.front().unwrap();
+            assert_eq!(order.kind, paragon_core::game::commands::USE_ABILITY);
+            assert_eq!(order.ints, [i32::from(id)]);
+            assert_eq!(order.objects, [actor, OBJECT_INVALID]);
+            assert!(order.player_issued);
+            assert!(game.world.orders(hero).unwrap().commands.is_empty());
+            assert_eq!(game.world.party_state().selection.ids(), &[hero]);
+        }
+    }
+
+    struct AbilityData;
+
+    impl Data for AbilityData {
+        fn m2da_int(&self, table: i32, column: &str, id: i32, _: &str) -> Option<i32> {
+            if table != abi_base::ID {
+                return None;
+            }
+            match (column, id) {
+                ("AbilityType", 1) => Some(1),
+                ("AbilityType", 10) => Some(ability::ITEM_TYPE),
+                ("AbilityType", _) => Some(2),
+                ("TargetType", 2) => Some(ability::TARGET_SELF | ability::TARGET_FRIENDLY),
+                ("TargetType", 3) => Some(ability::TARGET_HOSTILE),
+                ("TargetType", 4) => Some(ability::TARGET_FRIENDLY),
+                ("TargetType", 5) => Some(ability::TARGET_GROUND),
+                ("TargetType", _) => Some(ability::TARGET_SELF),
+                ("UseType", 1) => Some(4),
+                ("UseType", 6) => Some(3),
+                ("UseType", 7) => Some(2),
+                ("UseType", _) => Some(1),
+                ("ProcessWithEvent", 8) => Some(101),
+                _ => None,
+            }
+        }
+    }
+
+    fn ability_game(w: &mut Rules, actor: u32) -> Game<'_> {
+        use paragon_core::game::abilities::giving::{Acquisition, add_ability};
+        let mut game = Game::bare(w);
+        game.tables = &AbilityData;
+        for id in 1..=8 {
+            assert!(add_ability(&mut game, actor, id, None, Acquisition::FromSave));
+        }
+        let bar = game.world.interface_mut().quickbars.entry(actor).or_default();
+        for id in 1..=9 {
+            bar.slots
+                .insert((bar.current, id - 1), quickbar::QuickSlot::ability(id));
+        }
+        game
+    }
+
+    #[test]
+    fn guest_book_requests_require_a_learned_usable_talent_or_spell_but_no_slot() {
+        for id in [1, 2] {
+            let (mut w, hero, actor, _) = party();
+            let mut game = ability_game(&mut w, actor);
+            game.world.interface_mut().quickbars.remove(&actor);
+            for (talent, message) in [
+                (0, "Invalid ability request"),
+                (paragon_coop::MAX_TALENT_ID + 1, "Invalid ability request"),
+                (3, "No enemy detected within 25 m"),
+                (6, "Passive ability"),
+                (8, "Unsupported ability"),
+                (9, "Ability unavailable"),
+                (10, "Guest cannot use items"),
+            ] {
+                assert_eq!(act(&mut game, actor, None, true, None, Some(talent)), message);
+            }
+            assert_eq!(
+                act(&mut game, actor, None, false, None, Some(id)),
+                "Invalid ability request"
+            );
+            assert_eq!(
+                act(&mut game, actor, None, true, Some(1), Some(id)),
+                "Invalid ability request"
+            );
+            assert!(game.world.abilities_mut(actor).unwrap().cooldowns_mut().set(7, "", 3.0));
+            assert_eq!(act(&mut game, actor, None, true, None, Some(7)), "Ability on cooldown");
+            assert!(game.world.orders(actor).unwrap().commands.is_empty());
+            assert_eq!(act(&mut game, actor, None, true, None, Some(id)), "Casting on self");
+            let order = game.world.orders(actor).unwrap().commands.front().unwrap();
+            assert_eq!(order.kind, paragon_core::game::commands::USE_ABILITY);
+            assert_eq!(order.ints, [id]);
+            assert_eq!(order.objects, [actor, OBJECT_INVALID]);
+            assert!(game.world.orders(hero).unwrap().commands.is_empty());
+            assert_eq!(game.world.party_state().selection.ids(), &[hero]);
+        }
+    }
+
+    #[test]
+    fn guest_ability_checks_the_requested_slot_before_looking_for_an_enemy() {
+        let (mut w, _, actor, _) = party();
+        let mut game = ability_game(&mut w, actor);
+        assert_eq!(quick_ability(game.world, game.tables, actor, None).unwrap().id, 3);
+        for (requested, message) in [
+            (None, "No enemy detected within 25 m"),
+            (Some(3), "No enemy detected within 25 m"),
+            (Some(4), "Requires another ally"),
+            (Some(5), "Requires a ground target"),
+            (Some(6), "Passive ability"),
+            (Some(8), "Unsupported ability"),
+            (Some(9), "Ability unavailable"),
+            (Some(10), "Empty quickbar slot"),
+            (Some(11), "Invalid quickbar slot"),
+        ] {
+            assert_eq!(act(&mut game, actor, None, true, requested, None), message);
+        }
+        assert!(game.world.abilities_mut(actor).unwrap().cooldowns_mut().set(1, "", 3.0));
+        assert_eq!(act(&mut game, actor, None, true, Some(1), None), "Ability on cooldown");
+        let bar = game.world.interface_mut().quickbars.get_mut(&actor).unwrap();
+        bar.slots.get_mut(&(bar.current, 0)).unwrap().tag = "item".into();
+        assert_eq!(
+            act(&mut game, actor, None, true, Some(1), None),
+            "Guest cannot use items"
+        );
+        assert!(game.world.orders(actor).unwrap().commands.is_empty());
+        combat::modal::set_modal_ability(&mut game, actor, 7, true, true);
+        assert_eq!(
+            act(&mut game, actor, None, true, Some(7), None),
+            "Switching off ability"
+        );
     }
 
     #[test]

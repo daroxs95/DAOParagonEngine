@@ -2,7 +2,7 @@
 //!
 //! Winit still receives the normal window events and the native controller orbits its
 //! own game camera. Only bounded, camera-relative orders cross the network. The guest
-//! never runs the single-player input mapper or sends clicks to its local movies.
+//! never runs the single-player input mapper. Only local screens receive menu clicks.
 
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub(crate) struct GuestControls {
     #[cfg(feature = "gui")]
     pub(crate) clicked_slot: Option<u8>,
     #[cfg(feature = "gui")]
+    clicked_companion: Option<u8>,
+    #[cfg(feature = "gui")]
     click_owner: Option<u32>,
     test: Option<Playback>,
     playing: bool,
@@ -60,7 +62,11 @@ pub(super) fn install(app: &mut App) {
         controller.preference = ControllerPreference::Disabled;
     }
     app.insert_resource(GuestControls {
-        test: playback.then(Playback::default),
+        test: playback.then(|| Playback {
+            books: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("guest"),
+            pointer: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("pointer"),
+            ..default()
+        }),
         ..default()
     })
     .configure_sets(PreUpdate, InputSet::Read.run_if(|| false))
@@ -78,6 +84,8 @@ pub(super) fn install(app: &mut App) {
 #[derive(Default)]
 struct Playback {
     elapsed: f32,
+    books: bool,
+    pointer: bool,
 }
 
 impl Playback {
@@ -85,6 +93,44 @@ impl Playback {
         let before = self.elapsed;
         self.elapsed += seconds.min(0.1);
         keys.reset_all();
+        if self.pointer {
+            for (at, key) in [
+                (1., KeyCode::Digit2),
+                (4., KeyCode::Digit7),
+                (19., KeyCode::Escape),
+                (21., KeyCode::KeyC),
+                (24., KeyCode::KeyI),
+                (27., KeyCode::KeyJ),
+                (30., KeyCode::Escape),
+            ] {
+                if before < at && self.elapsed >= at {
+                    keys.press(key);
+                    eprintln!("NATIVE guest key {key:?}");
+                }
+            }
+            return;
+        }
+        if self.books {
+            for (at, key) in [
+                (1., KeyCode::KeyM),
+                (4.5, KeyCode::Escape),
+                (6., KeyCode::KeyP),
+                (9., KeyCode::Escape),
+                (10.5, KeyCode::KeyK),
+                (13.5, KeyCode::Escape),
+                (15., KeyCode::Escape),
+                (18., KeyCode::Escape),
+                (19.5, KeyCode::F3),
+                (21., KeyCode::Tab),
+                (22.5, KeyCode::Digit1),
+            ] {
+                if before < at && self.elapsed >= at {
+                    keys.press(key);
+                    eprintln!("NATIVE guest key {key:?}");
+                }
+            }
+            return;
+        }
         if (1.0..2.5).contains(&self.elapsed) {
             keys.press(KeyCode::KeyW);
         } else if (3.0..4.2).contains(&self.elapsed) {
@@ -104,6 +150,11 @@ impl Playback {
 }
 
 impl GuestControls {
+    #[cfg(feature = "gui")]
+    pub(crate) fn menu_mouse_down(&self) -> bool {
+        self.buttons.pressed(MouseButton::Left)
+    }
+
     /// Keep a private copy of pressed keys. The local game's buttons remain neutral
     /// so hotkeys for saves, menus, pause, party selection and console never dispatch.
     fn read<'a>(&mut self, events: impl Iterator<Item = &'a WindowEvent>, focused: bool, seconds: f32) -> f32 {
@@ -133,8 +184,11 @@ impl GuestControls {
             }
         }
         if let Some(test) = &mut self.test {
-            self.buttons.reset_all();
-            test.step(&mut self.held, if self.playing { seconds } else { 0.0 });
+            if !test.pointer {
+                self.buttons.reset_all();
+            }
+            let advance = self.playing || ((test.books || test.pointer) && test.elapsed > 0.);
+            test.step(&mut self.held, if advance { seconds } else { 0.0 });
             unfocused = false;
             wheel = 0.0;
         }
@@ -184,11 +238,16 @@ impl GuestControls {
             .iter()
             .position(|&key| keys.just_pressed(key))
             .map(|i| (i + 1) as u8);
+        let companion = [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4]
+            .iter()
+            .position(|&key| keys.just_pressed(key))
+            .map(|i| (i + 1) as u8);
         self.frame = if self.enabled {
             Input {
                 x: axis(KeyCode::KeyD, KeyCode::KeyA),
                 y: axis(KeyCode::KeyW, KeyCode::KeyS),
-                next: keys.just_pressed(KeyCode::Tab),
+                next: companion.is_none() && keys.just_pressed(KeyCode::Tab),
+                companion,
                 cycle_enemy: keys.just_pressed(KeyCode::KeyT),
                 attack: keys.just_pressed(KeyCode::Space),
                 ability: keys.just_pressed(KeyCode::KeyR) || slot.is_some(),
@@ -217,9 +276,16 @@ fn capture(
     mut messages: MessageWriter<KeyMessage>,
     camera: Option<Res<GameCamera>>,
     time: Res<Time<Real>>,
+    #[cfg(feature = "gui")] tree: Option<Res<crate::ui::gui::SharedTree>>,
+    #[cfg(feature = "gui")] mut commands: Commands,
 ) {
     let focused = devices.pointer.focused();
     let wheel = controls.read(devices.events.read(), focused, time.delta_secs());
+    #[cfg(feature = "gui")]
+    if let Some(test) = controls.test.as_ref().filter(|test| test.pointer) {
+        let elapsed = test.elapsed;
+        super::menu_test::pointer(elapsed, &mut commands, &mut controls.buttons);
+    }
     // Retain window close, resize, focus, motion and the native camera's own picks.
     // Ruffle also receives raw keyboard text and mouse buttons outside the mapper.
     devices.keys.reset_all();
@@ -227,6 +293,47 @@ fn capture(
     devices.typed.clear();
     let dragging = camera.is_some_and(|c| c.cursor_held);
     let cursor = held_cursor_point(dragging, devices.pointer.physical().map(|p| (p.x, p.y)));
+    #[cfg(feature = "gui")]
+    if let Some(tree) = tree {
+        let t = tree.lock();
+        let mut menu = t.any_screen() || t.game_mode == paragon_core::gui::GameMode::Gui;
+        if controls.test.as_ref().is_some_and(|p| p.books)
+            && let Some(key) = controls.held.get_just_pressed().next()
+        {
+            eprintln!(
+                "NATIVE routing {key:?} enabled={} front={} loading={} mode={:?} top={:?} dragging={dragging}",
+                controls.enabled,
+                t.front_end,
+                t.loading_up,
+                t.game_mode,
+                t.top()
+            );
+        }
+        if controls.enabled && t.front_end == 2 && !t.loading_up && !dragging {
+            if let Some(action) = super::menus::hotkey(&controls.held, t.top()) {
+                messages.write(action);
+                menu = true;
+            }
+            if controls.buttons.just_pressed(MouseButton::Left) {
+                messages.write(KeyMessage::Other("GUICursorLeftButtonDownMessage"));
+            }
+            if controls.buttons.just_released(MouseButton::Left) {
+                messages.write(KeyMessage::Other("GUICursorLeftButtonUpMessage"));
+            }
+            if menu && wheel != 0. {
+                messages.write(KeyMessage::Other(if wheel > 0. {
+                    "GUICursorScrollUpMessage"
+                } else {
+                    "GUICursorScrollDownMessage"
+                }));
+            }
+        }
+        if menu {
+            controls.enabled = false;
+            controls.map(&mut inputs, cursor, false);
+            return;
+        }
+    }
     controls.map(&mut inputs, cursor, dragging);
     if wheel > 0.0 {
         messages.write(KeyMessage::CameraZoomIn);
@@ -292,6 +399,27 @@ impl Walk {
     }
 }
 
+/// Convert the native portrait rollover to the same party-bar position as F1–F4.
+/// Only the topmost portrait movie can request this, never a world-space click.
+#[cfg(feature = "gui")]
+pub(crate) fn record_click(world: &mut World, slot: Option<u8>, portraits: bool) {
+    let portrait = world
+        .get_resource::<crate::ui::hud::PointerOverGui>()
+        .filter(|_| portraits && slot.is_none() && rules::has_rules(world))
+        .and_then(|gui| gui.targeted_player)
+        .and_then(|id| {
+            paragon_core::game::party::party_bar::party_bar(rules::rules(world))
+                .members
+                .iter()
+                .position(|&member| member == id)
+                .map(|i| (i + 1) as u8)
+        });
+    if let Some(mut guest) = world.get_resource_mut::<GuestControls>() {
+        guest.clicked_slot = slot;
+        guest.clicked_companion = portrait;
+    }
+}
+
 /// Called once each frame by the guest transport. The local camera's heading uses
 /// the same +X toward +Y game coordinates as the authoritative host's steering.
 pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
@@ -313,9 +441,15 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
     #[cfg(feature = "gui")]
     {
         let clicked = controls.clicked_slot.take();
-        if controls.playing && controls.click_owner == actor.map(|a| a.id) && clicked.is_some() {
-            input.slot = clicked;
-            input.ability = true;
+        let portrait = controls.clicked_companion.take();
+        if controls.playing && controls.click_owner == actor.map(|a| a.id) {
+            if let Some(index) = portrait {
+                input.companion = Some(index);
+                input.next = false;
+            } else if clicked.is_some() {
+                input.slot = clicked;
+                input.ability = true;
+            }
         }
         controls.quickbar_click &= controls.playing;
         controls.click_owner = actor.filter(|_| controls.quickbar_click).map(|a| a.id);
@@ -332,7 +466,7 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
         };
         input.attack |= hostile;
     }
-    if input.next || input.attack || input.ability || input.x != 0.0 || input.y != 0.0 {
+    if input.next || input.companion.is_some() || input.attack || input.ability || input.x != 0.0 || input.y != 0.0 {
         controls.destination = None;
     } else if let Some(walk) = controls.destination {
         match walk.axes(actor, now, yaw) {
@@ -423,6 +557,26 @@ mod tests {
     }
 
     #[test]
+    fn function_keys_request_party_slots_once_and_override_tab() {
+        let mut controls = GuestControls::default();
+        let mut inputs = Inputs::default();
+        for (i, code) in [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4]
+            .into_iter()
+            .enumerate()
+        {
+            let keys = [code, KeyCode::Tab].map(|keycode| WindowEvent::KeyboardInput(key(keycode)));
+            controls.read(keys.iter(), true, 0.1);
+            controls.map(&mut inputs, (100, 200), false);
+            assert_eq!(controls.frame.companion, Some(i as u8 + 1));
+            assert!(!controls.frame.next);
+            controls.read(std::iter::empty(), true, 0.1);
+            controls.map(&mut inputs, (100, 200), false);
+            assert_eq!(controls.frame.companion, None);
+            controls.held.reset_all();
+        }
+    }
+
+    #[test]
     fn click_walk_stays_in_world_space_across_orbit_and_stops_before_turning_back() {
         let actor = Actor {
             id: 8,
@@ -486,6 +640,27 @@ mod tests {
         w.ecs_mut().resource_mut::<GuestControls>().frame.attack = true;
         assert!(sample(w.ecs_mut(), true).attack);
         assert!(!sample(w.ecs_mut(), true).attack);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn only_a_foreground_portrait_rollover_requests_a_party_slot() {
+        let (mut w, id) = party();
+        selection::set_selection_list(&mut w, &[id], true);
+        w.ecs_mut().insert_resource(crate::ui::hud::PointerOverGui {
+            targeted_player: Some(id),
+            ..default()
+        });
+        for front in [true, false] {
+            w.ecs_mut().resource_mut::<GuestControls>().quickbar_click = true;
+            sample(w.ecs_mut(), true);
+            record_click(w.ecs_mut(), None, front);
+            w.ecs_mut().resource_mut::<GuestControls>().quickbar_click = false;
+            let input = sample(w.ecs_mut(), true);
+            assert_eq!(input.companion, front.then_some(2));
+            assert!(!input.next && !input.ability);
+            assert_eq!(sample(w.ecs_mut(), true).companion, None);
+        }
     }
 
     #[cfg(feature = "gui")]

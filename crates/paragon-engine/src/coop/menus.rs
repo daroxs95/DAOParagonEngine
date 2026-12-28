@@ -1,0 +1,292 @@
+//! Player 2 browses local game screens. Only validated companion orders go to Player 1.
+use crate::{input::KeyMessage, scripting::rules, ui::gui::SharedTree};
+use bevy::prelude::*;
+use paragon_coop::Input;
+use paragon_core::{
+    game::party::selection,
+    gui::{GameMode, full_screen::Screen},
+    world::World as Rules,
+};
+use std::time::{Duration, Instant};
+
+pub(super) fn hotkey(keys: &ButtonInput<KeyCode>, top: Screen) -> Option<KeyMessage> {
+    if keys.just_pressed(KeyCode::Escape) {
+        return Some(if top == Screen::None {
+            KeyMessage::ToggleScreen(Screen::MainMenu.name())
+        } else {
+            KeyMessage::PopGUIScreen
+        });
+    }
+    if top != Screen::None && !top.book() {
+        return None;
+    }
+    [
+        (KeyCode::KeyM, Screen::Map),
+        (KeyCode::KeyP, Screen::SpellsTalents),
+        (KeyCode::KeyK, Screen::Skills),
+        (KeyCode::KeyC, Screen::CharacterRecord),
+        (KeyCode::KeyI, Screen::Inventory),
+        (KeyCode::KeyJ, Screen::Journal),
+    ]
+    .into_iter()
+    .find(|(k, _)| keys.just_pressed(*k))
+    .map(|(_, screen)| KeyMessage::ToggleScreen(screen.name()))
+}
+
+/// Keep world clicks out of the local rules engine. Portraits and the quickbar
+/// are handled separately by the host-validated companion input path.
+pub(crate) fn interactive(movie: &str) -> bool {
+    matches!(
+        movie,
+        "navbar"
+            | "minimap"
+            | "bookfront"
+            | "bookback"
+            | "map"
+            | "abilities"
+            | "characterrecord"
+            | "inventory"
+            | "journal"
+            | "itemexamine"
+            | "mainmenu"
+            | "optionsmenu"
+            | "popuplayer"
+    )
+}
+
+pub(super) fn open(world: &World) -> bool {
+    world
+        .get_resource::<SharedTree>()
+        .is_some_and(|tree| tree.lock().any_screen())
+        || (rules::has_rules(world) && rules::rules(world).game_mode_controller().mode() == GameMode::Gui)
+}
+
+pub(super) fn close(world: &mut World) {
+    world.remove_resource::<Talent>();
+    if let Some(tree) = world.get_resource::<SharedTree>().cloned()
+        && rules::has_rules(world)
+        && open(world)
+    {
+        tree.lock()
+            .handle_message_hide_full_screen_gui_message(rules::rules_mut(world), true);
+    }
+}
+
+#[derive(Resource)]
+struct Talent {
+    actor: u32,
+    id: i32,
+    clicked: Instant,
+}
+
+/// Never send a buffered click from a different actor, load or pause.
+pub(super) fn take_talent(world: &mut World, actor: Option<u32>, keys: Input) -> Input {
+    if let Some(talent) = world.remove_resource::<Talent>()
+        && actor == Some(talent.actor)
+        && talent.clicked.elapsed() < Duration::from_secs(2)
+        && keys.companion.is_none()
+        && !keys.next
+    {
+        return Input {
+            ability: true,
+            talent: Some(talent.id),
+            ..Default::default()
+        };
+    }
+    keys
+}
+
+fn allowed_screen(name: &str) -> bool {
+    matches!(
+        Screen::named(name),
+        Some(
+            Screen::MainMenu
+                | Screen::Map
+                | Screen::Skills
+                | Screen::SpellsTalents
+                | Screen::Inventory
+                | Screen::CharacterRecord
+                | Screen::Journal
+                | Screen::ItemExamine
+                | Screen::Options
+                | Screen::PopupLayer
+        )
+    )
+}
+
+/// Both synchronous movie calls and posted messages pass through here. Consume
+/// actions that could fork the guest's copy of the campaign before local dispatch.
+pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
+    let (path, args) = message.split_once(' ').unwrap_or((message, ""));
+    let name = path.strip_prefix("GUI.").unwrap_or(path);
+    if matches!(
+        name,
+        "ToggleFullScreenGUIMessage" | "PopGUIScreenMessage" | "SetFullScreenGUI"
+    ) && std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("guest")
+    {
+        eprintln!("NATIVE menu command {message}");
+    }
+    match name {
+        "ToggleFullScreenGUI"
+        | "ToggleFullScreenGUIMessage"
+        | "SetFullScreenGUIMessage"
+        | "SetFullScreenGUI"
+        | "GameModeController.PushGUIScreen"
+        | "PushGUIScreenMessage" => !allowed_screen(args),
+        "GameModeController.ExitToStartMenu"
+        | "GameModeController.ExitToStartMenuMessage"
+        | "GameModeController.ShutDownToStartMenuMessage" => {
+            tree.lock().quit = true;
+            true
+        }
+        "GameModeController.PerformAbility" | "GameModeController.PerformAbilityMessage" => {
+            let actor = selection::controlled(w.party_state());
+            let mut fields = args.split_whitespace();
+            let id = fields.next().and_then(|v| v.parse::<i32>().ok());
+            let caster = fields.next().and_then(|v| v.parse::<i64>().ok());
+            let item = fields.next().and_then(|v| v.parse::<i64>().ok());
+            if let Some(id) = id.filter(|id| (1..=paragon_coop::MAX_TALENT_ID).contains(id))
+                && actor != w.hero()
+                && w.abilities(actor).is_some_and(|a| a.holds(id))
+                && caster.is_none_or(|v| v == i64::from(actor) || v == -1 || v == 0)
+                && item.is_none_or(|v| matches!(v, 0 | -1 | 4294967295))
+                && tree.lock().abilities_up()
+            {
+                w.ecs_mut().insert_resource(Talent {
+                    actor,
+                    id,
+                    clicked: Instant::now(),
+                });
+                tree.lock().handle_message_hide_full_screen_gui_message(w, true);
+            }
+            true
+        }
+        // Display hooks, tooltips, read-only inventory filters and book navigation.
+        "PopGUIScreen"
+        | "GameModeController.PopGUIScreen"
+        | "PopGUIScreenMessage"
+        | "HideFullScreenGUI"
+        | "HideFullScreenGUIMessage"
+        | "HideGUIScreen"
+        | "GameModeController.HideGUIScreen"
+        | "HideGuiScene"
+        | "DialogBoxClosed"
+        | "DialogBoxClosedMessage"
+        | "GameModeController.FindAbilityChains"
+        | "SelectNextCharacterMessage"
+        | "SelectPreviousCharacterMessage"
+        | "SelectNextCharacter"
+        | "SelectPreviousCharacter"
+        | "GUIInventory.SetItemListFilter"
+        | "GUIInventory.SetBackpackSort"
+        | "GUIItemExamine.ShowItemExamine"
+        | "Player.MapZoom"
+        | "Player.LegendVisible"
+        | "Area.OnMinimapScaleChanged"
+        | "UpdateFloatyLayerStageSize"
+        | "InvokeCallback"
+        | "InvokeCallbackMessage"
+        | "GameModeController.InvokeCallbackMessage"
+        | "ShowBookContents"
+        | "ShowBookFront"
+        | "HideBookFront"
+        | "HideBookBack" => false,
+        _ if name.starts_with("GUIBookback.")
+            || name.starts_with("GUIPopupLayer.")
+            || name.starts_with("Paperdoll.")
+            || name.starts_with("GUITooltips.")
+            || name.starts_with("Options.")
+            || name.starts_with("GUIOptions.")
+            || name.starts_with("GUIJournal.")
+            || name.starts_with("Journal.")
+            || name.starts_with("SetCursor") =>
+        {
+            false
+        }
+        _ if name.starts_with("SaveLoad.")
+            || name.contains("SaveGame")
+            || name.contains("LoadGame")
+            || name == "LoadModule"
+            || name.contains("LevelUp")
+            || name.starts_with("Container.")
+            || name.starts_with("SelectedChar.")
+            || name.starts_with("GameModeController.")
+            || name.starts_with("GameModeExplore.")
+            || name.starts_with("Party.") =>
+        {
+            true
+        }
+        // Do not suppress the engine's own load and HUD setup messages.
+        _ => tree.lock().any_screen(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guest_can_open_books_and_escape_without_exposing_campaign_actions() {
+        let mut w = Rules::default();
+        let tree = SharedTree::default();
+        tree.lock().front_end = 2;
+        for (key, screen) in [
+            (KeyCode::Escape, Screen::MainMenu),
+            (KeyCode::KeyM, Screen::Map),
+            (KeyCode::KeyP, Screen::SpellsTalents),
+            (KeyCode::KeyK, Screen::Skills),
+            (KeyCode::KeyI, Screen::Inventory),
+            (KeyCode::KeyC, Screen::CharacterRecord),
+            (KeyCode::KeyJ, Screen::Journal),
+        ] {
+            let mut keys = ButtonInput::default();
+            keys.press(key);
+            assert_eq!(
+                hotkey(&keys, Screen::None),
+                Some(KeyMessage::ToggleScreen(screen.name()))
+            );
+            assert!(!consume(
+                &mut w,
+                &tree,
+                &format!("ToggleFullScreenGUIMessage {}", screen.name())
+            ));
+        }
+        let mut esc = ButtonInput::default();
+        esc.press(KeyCode::Escape);
+        assert_eq!(hotkey(&esc, Screen::Map), Some(KeyMessage::PopGUIScreen));
+        for message in [
+            "SaveLoad.SaveGame 1",
+            "GameModeController.PushGUIScreen SaveLoad",
+            "GameModeController.PerformUseObject 1 2 3",
+            "GUI.SelectedChar.EquipItem 3 4",
+            "ToggleFullScreenGUIMessage WorldMap",
+            "SetFullScreenGUI LevelUp",
+            "LoadModule Other",
+        ] {
+            assert!(consume(&mut w, &tree, message), "{message}");
+        }
+        assert!(!tree.lock().quit);
+        assert!(consume(&mut w, &tree, "GameModeController.ExitToStartMenu"));
+        assert!(tree.lock().quit);
+    }
+
+    #[test]
+    fn guest_talent_click_cannot_be_replayed_or_redirected() {
+        let mut world = World::new();
+        let queue = |w: &mut World| {
+            w.insert_resource(Talent {
+                actor: 2,
+                id: 8,
+                clicked: Instant::now(),
+            });
+        };
+        queue(&mut world);
+        assert!(take_talent(&mut world, Some(3), Input::default()).talent.is_none());
+        queue(&mut world);
+        assert!(take_talent(&mut world, None, Input::default()).talent.is_none());
+        queue(&mut world);
+        let sent = take_talent(&mut world, Some(2), Input::default());
+        assert_eq!(sent.talent, Some(8));
+        assert!(sent.ability);
+        assert!(take_talent(&mut world, Some(2), Input::default()).talent.is_none());
+    }
+}

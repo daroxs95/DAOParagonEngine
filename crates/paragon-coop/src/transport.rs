@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-const MAGIC: &[u8; 8] = b"DAONAT02";
+const MAGIC: &[u8; 8] = b"DAONAT03";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 const SNAP_LIMIT: usize = 256 * 1024;
 const INPUT_LIMIT: usize = 512;
@@ -553,6 +553,19 @@ mod tests {
         );
         eventually(|| host.input().is_some_and(|(_, i)| i.attack && i.y == 1.));
         assert!(!host.input().unwrap().1.attack);
+        guest.submit(
+            epoch,
+            Some(Input {
+                ability: true,
+                talent: Some(300_100),
+                ..Input::default()
+            }),
+        );
+        eventually(|| {
+            host.input()
+                .is_some_and(|(_, i)| i.ability && i.talent == Some(300_100))
+        });
+        assert!(host.input().unwrap().1.talent.is_none());
         save[55] = 23;
         host.checkpoint(save.clone()).unwrap();
         assert!(host.input().is_none());

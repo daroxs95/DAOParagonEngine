@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 39772;
 pub const SAVE_NAME: &str = "Companion/Slot_1";
 pub const SAVE_PATH: &str = "Characters/Companion/Saves/Slot_1/savegame.das";
+/// Includes the six-digit DLC talent IDs. The host also checks the companion's learned list.
+pub const MAX_TALENT_ID: i32 = 999_999;
 
 pub fn private_address(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
@@ -76,9 +78,13 @@ pub struct Input {
     pub zoom: f32,
     pub attack: bool,
     pub next: bool,
+    /// One-based party-bar slot (F1 to F4), never an object ID.
+    pub companion: Option<u8>,
     pub cycle_enemy: bool,
     pub ability: bool,
     pub slot: Option<u8>,
+    /// A spell or talent from the book, never a command, caster, item or target.
+    pub talent: Option<i32>,
 }
 
 impl Default for Input {
@@ -91,9 +97,11 @@ impl Default for Input {
             zoom: 7.,
             attack: false,
             next: false,
+            companion: None,
             cycle_enemy: false,
             ability: false,
             slot: None,
+            talent: None,
         }
     }
 }
@@ -104,7 +112,11 @@ impl Input {
             && self.y.abs() <= 1.
             && self.yaw.abs() <= 1000.
             && (3.0..=14.0).contains(&self.zoom)
+            && self.companion.is_none_or(|s| !self.next && (1..=4).contains(&s))
             && self.slot.is_none_or(|s| self.ability && (1..=10).contains(&s))
+            && self
+                .talent
+                .is_none_or(|id| self.ability && self.slot.is_none() && (1..=MAX_TALENT_ID).contains(&id))
     }
     /// Rotate the local stick to the game's right-handed horizontal XY plane.
     pub fn direction(self) -> [f32; 2] {
@@ -123,17 +135,17 @@ const STALE: Duration = Duration::from_millis(450);
 #[derive(Default)]
 struct Controls {
     axes: Option<(Input, Instant)>,
-    next: Option<Instant>,
+    switch: Option<(Instant, Option<u8>)>,
     cycle_enemy: Option<Instant>,
     attack: Option<Instant>,
-    ability: Option<(Instant, Option<u8>)>,
+    ability: Option<(Instant, Option<u8>, Option<i32>)>,
 }
 
 impl Controls {
     fn accept(&mut self, input: Input, now: Instant) {
         self.axes = Some((input, now));
-        if input.next {
-            self.next = Some(now);
+        if input.next || input.companion.is_some() {
+            self.switch = Some((now, input.companion));
         }
         if input.cycle_enemy {
             self.cycle_enemy = Some(now);
@@ -142,18 +154,21 @@ impl Controls {
             self.attack = Some(now);
         }
         if input.ability {
-            self.ability = Some((now, input.slot));
+            self.ability = Some((now, input.slot, input.talent));
         }
     }
     fn poll(&mut self, now: Instant) -> Input {
         let fresh = |at: Instant| now.saturating_duration_since(at) < STALE;
         let mut input = self.axes.filter(|(_, t)| fresh(*t)).map(|(i, _)| i).unwrap_or_default();
-        input.next = self.next.take().is_some_and(fresh);
+        let switch = self.switch.take().filter(|(at, _)| fresh(*at));
+        input.next = matches!(switch, Some((_, None)));
+        input.companion = switch.and_then(|(_, slot)| slot);
         input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
         input.attack = self.attack.take().is_some_and(fresh);
-        let ability = self.ability.take().filter(|(at, _)| fresh(*at));
+        let ability = self.ability.take().filter(|(at, ..)| fresh(*at));
         input.ability = ability.is_some();
-        input.slot = ability.and_then(|(_, slot)| slot);
+        input.slot = ability.and_then(|(_, slot, _)| slot);
+        input.talent = ability.and_then(|(_, _, talent)| talent);
         input
     }
 }

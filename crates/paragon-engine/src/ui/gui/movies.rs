@@ -318,6 +318,12 @@ impl MovieCache {
                     swf = patched;
                 }
             }
+            #[cfg(feature = "coop")]
+            if stem.eq_ignore_ascii_case("startmenu2")
+                && let Some(patched) = crate::coop::title::patch(&swf)
+            {
+                swf = patched;
+            }
             // Replace the dead EA store & download progress tabs in Downloadable Content with `Installed Content` + `Paragon Mods`.
             if stem.eq_ignore_ascii_case("prccontentmanager") || stem.eq_ignore_ascii_case("gp_prccontentmanager") {
                 let tab_lbl = paragon_core::i18n::tr("Paragon Mods");
