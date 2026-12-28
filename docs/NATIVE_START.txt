@@ -36,6 +36,11 @@ can resume. Esc on Player 2 cancels aiming, goes back or opens a local menu.
 PLAYER 2
 WASD moves. Q/E or right-drag rotates. Scroll zooms. Tab cycles characters.
 F1 to F4, a portrait or a party member in the world selects that character.
+Hold the left mouse button and drag a box around characters to select them.
+Shift-drag adds to the group. Shift-click or Shift+F1 to F4 toggles a member.
+Ctrl+A, = or the party button selects everyone available. Repeat for just
+the lead. WASD, ground moves and attacks apply to the group. The lead uses
+abilities, items and interactions. Click a portrait to select just one.
 You can take the hero when Player 1 selects someone else. Player 1 gets
 priority if both players try to control the same character.
 Right-click ground to move, a hostile to attack or an object to interact.

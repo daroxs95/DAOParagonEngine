@@ -33,13 +33,14 @@ pub(super) fn hotkey(keys: &ButtonInput<KeyCode>, top: Screen) -> Option<KeyMess
     .map(|(_, screen)| KeyMessage::ToggleScreen(screen.name()))
 }
 
-/// The quickbar needs native mouse events for drag and drop. Its activation
-/// and edit messages are intercepted before they reach the local rules engine.
+/// The quickbar needs native drag and drop, and the party bar its select-all button.
+/// Consume their commands before they reach the local rules engine.
 pub(crate) fn interactive(movie: &str) -> bool {
     matches!(
         movie,
         "navbar"
             | "quickbar"
+            | "portraits"
             | "levelup"
             | "minimap"
             | "bookfront"
@@ -92,8 +93,7 @@ pub(super) fn take_talent(world: &mut World, actor: Option<u32>, keys: Input) ->
     if let Some(talent) = world.remove_resource::<Talent>()
         && actor == Some(talent.actor)
         && talent.clicked.elapsed() < Duration::from_secs(2)
-        && keys.companion.is_none()
-        && !keys.next
+        && !keys.changes_party()
     {
         return Input {
             ability: true,
@@ -141,6 +141,12 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
         eprintln!("NATIVE menu command {message}");
     }
     match name {
+        "Party.ToggleFullPartySelectMessage" | "ToggleFullPartySelectMessage" => {
+            if let Some(mut guest) = w.ecs_mut().get_resource_mut::<super::controls::GuestControls>() {
+                guest.select_all_clicked();
+            }
+            true
+        }
         "ToggleFullScreenGUI"
         | "ToggleFullScreenGUIMessage"
         | "SetFullScreenGUIMessage"
@@ -308,6 +314,20 @@ mod tests {
         assert!(take_talent(&mut world, Some(3), Input::default()).talent.is_none());
         queue(&mut world);
         assert!(take_talent(&mut world, None, Input::default()).talent.is_none());
+        for request in [
+            Input {
+                selection: Some(0b0110),
+                ..default()
+            },
+            Input {
+                toggle_all: true,
+                ..default()
+            },
+        ] {
+            queue(&mut world);
+            let sent = take_talent(&mut world, Some(2), request);
+            assert!(sent.changes_party() && sent.talent.is_none());
+        }
         queue(&mut world);
         let sent = take_talent(&mut world, Some(2), Input::default());
         assert_eq!(sent.talent, Some(8));

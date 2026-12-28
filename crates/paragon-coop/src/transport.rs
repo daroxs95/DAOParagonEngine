@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-pub(crate) const MAGIC: &[u8; 8] = b"DAONAT05";
+pub(crate) const MAGIC: &[u8; 8] = b"DAONAT06";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 // Includes two bounded lists of world objects and escaped labels in a crowded area.
 const SNAP_LIMIT: usize = 384 * 1024;
@@ -557,6 +557,7 @@ mod tests {
             area_tag: label.clone(),
             message: "\\".repeat(512),
             actor: Some(1),
+            selection: vec![1, 2, 3, 4],
             modes: (1..=Snapshot::MAX_MODES as i32).collect(),
             cooldowns: (1..=Snapshot::MAX_COOLDOWNS as i32)
                 .map(|id| (id, label.clone(), 1., 2.))
@@ -569,7 +570,7 @@ mod tests {
                 tag: label.clone(),
                 template: label.clone(),
                 hp: 10.,
-                party: id == 1,
+                party: id <= 4,
                 position: [-f32::MIN_POSITIVE; 3],
                 ..Unit::default()
             });
@@ -603,12 +604,14 @@ mod tests {
         assert!(Client::open(&invite, ip, port).is_err());
         let snap = Snapshot {
             actor: Some(7),
-            units: vec![Unit {
-                id: 7,
-                hp: 3.,
-                party: true,
-                ..Unit::default()
-            }],
+            units: (7..=8)
+                .map(|id| Unit {
+                    id,
+                    hp: 3.,
+                    party: true,
+                    ..Unit::default()
+                })
+                .collect(),
             ..Snapshot::default()
         };
         host.publish(&snap).unwrap();
@@ -645,11 +648,21 @@ mod tests {
         let mut aiming = snap.clone();
         aiming.paused = true;
         aiming.tactical_pause = true;
+        aiming.selection = vec![7, 8];
         aiming.aim = Some((11, 300_100));
         aiming.cooldowns.push((17, String::new(), 1., 4.));
         aiming.modes.push(23);
         host.publish(&aiming).unwrap();
         eventually(|| matches!(guest.poll(), GuestUpdate::World(s) if *s == aiming));
+        guest.submit(
+            epoch,
+            Some(Input {
+                selection: Some(0b0011),
+                ..Input::default()
+            }),
+        );
+        eventually(|| host.input().is_some_and(|(_, i)| i.selection == Some(0b0011)));
+        assert!(host.input().unwrap().1.selection.is_none());
         let pick = Some((11, crate::AimPick::Point([24.5, 3.2, -1.])));
         guest.submit(
             epoch,
@@ -681,6 +694,15 @@ mod tests {
         thread::sleep(3 * TICK);
         let blocked = host.input().unwrap().1;
         assert!(blocked.pick.is_none() && blocked.pause.is_none());
+        guest.submit(
+            epoch,
+            Some(Input {
+                toggle_all: true,
+                ..Input::default()
+            }),
+        );
+        thread::sleep(3 * TICK);
+        assert!(!host.input().unwrap().1.changes_party());
         save[55] = 23;
         host.checkpoint(save.clone()).unwrap();
         assert!(host.input().is_none());
@@ -697,14 +719,14 @@ mod tests {
         guest.submit(
             epoch,
             Some(Input {
-                next: true,
+                selection: Some(0b0110),
                 ..Input::default()
             }),
         );
         thread::sleep(Duration::from_millis(85));
         assert!(host.input().is_none());
         guest.submit(next, Some(Input::default()));
-        eventually(|| host.input().is_some_and(|(_, i)| !i.next));
+        eventually(|| host.input().is_some_and(|(_, i)| !i.changes_party()));
         drop(guest);
         eventually(|| !host.connected());
         let (second, resumed, copy) = Client::open(&invite, ip, port).unwrap();

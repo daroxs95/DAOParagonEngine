@@ -521,6 +521,27 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
     pose
 }
 
+/// The party bar and selection rings read the full list. Only a new lead should
+/// move the camera or reset the character currently shown by the GUI.
+fn show_selection(w: &mut Rules, lead: u32, group: &[u32]) {
+    if w.party_state().selection.ids() == group {
+        return;
+    }
+    if selection::controlled(w.party_state()) == lead {
+        // The native list setter also sends a focus reset when only the other
+        // members change. Keep any earlier notifications, e.g. from a load.
+        type FocusChanges = Messages<selection::SelectionChanged>;
+        let pending = std::mem::take(&mut *w.ecs_mut().resource_mut::<FocusChanges>());
+        selection::set_selection_list(w, group, true);
+        *w.ecs_mut().resource_mut::<FocusChanges>() = pending;
+        return;
+    }
+    selection::set_selection_list(w, group, true);
+    if w.ecs().contains_resource::<Messages<CameraTarget>>() {
+        w.ecs_mut().write_message(CameraTarget::Snap);
+    }
+}
+
 /// Called on the guest before InputDispatchSet. Returns the LOCAL actor ID for native controls.
 pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32>, &'static str> {
     if !super::in_play(world) {
@@ -544,14 +565,21 @@ pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32
         return Err("Different area. Load the same save as the host");
     };
     let ids = map_units(w, area, &snapshot.units);
-    let actor = snapshot
-        .actor
-        .and_then(|host| ids.get(&host).copied())
-        .filter(|&id| party(w, id) && w.creature(id).is_some_and(|c| c.control.controllable));
-    if snapshot.actor.is_some() && actor.is_none() {
+    // Resolve the whole group before moving or highlighting any member.
+    let Some(group) = snapshot
+        .selected()
+        .iter()
+        .map(|host| {
+            ids.get(host)
+                .copied()
+                .filter(|&id| party(w, id) && w.creature(id).is_some_and(|c| c.control.controllable))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
         suspend(world);
         return Err("Companion missing. Load the same save as the host");
-    }
+    };
+    let actor = group.first().copied();
     ensure_replica(world);
     let alpha = if snapshot.paused {
         1.0
@@ -593,15 +621,7 @@ pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32
     w.set_paused(snapshot.paused || actor.is_none(), false);
     if let Some(id) = actor {
         show_abilities(w, id, snapshot);
-    }
-    if let Some(id) = actor
-        && w.party_state().selection.ids() != [id]
-    {
-        // mark_controlled follows the selection in InputDispatchSet and attaches the native camera.
-        selection::set_selection_list(w, &[id], true);
-        if world.contains_resource::<Messages<CameraTarget>>() {
-            world.write_message(CameraTarget::Snap);
-        }
+        show_selection(w, id, &group);
     }
     Ok(actor)
 }
@@ -641,6 +661,70 @@ mod tests {
         frame.modes.clear();
         show_abilities(&mut guest, local, &frame);
         assert_eq!(guest.creature(local).unwrap().ability_status(7), 0);
+    }
+
+    #[test]
+    fn guest_selection_tracks_local_members_without_refocusing_or_cancelling_aim() {
+        use selection::SelectionChanged;
+        let (mut host, a, b) = game(false);
+        let (mut guest, local_a, local_b) = game(true);
+        membership::set_follower_state(&mut host, b, membership::ACTIVE);
+        membership::set_follower_state(&mut guest, local_b, membership::ACTIVE);
+        guest.ecs_mut().init_resource::<Messages<CameraTarget>>();
+        guest.forget_told::<SelectionChanged>();
+        let mut frame = capture(host.ecs(), Some(a), false).unwrap();
+        assert_eq!(apply(guest.ecs_mut(), &frame), Ok(Some(local_a)));
+        assert_eq!(guest.party_state().selection.ids(), &[local_a]);
+        guest.input_mut().aim.begin_targeting(
+            &mut paragon_core::gui::Interface::default(),
+            &|_, _, _| None,
+            5,
+            local_a,
+            paragon_core::scripting::value::OBJECT_INVALID,
+            paragon_core::game::combat::ability::TARGET_GROUND,
+        );
+        let generation = guest.input().aim.aim().unwrap().generation;
+        frame.aim = Some((1, 5));
+        frame.selection = vec![a, b];
+        for _ in 0..2 {
+            assert_eq!(apply(guest.ecs_mut(), &frame), Ok(Some(local_a)));
+            assert_eq!(guest.party_state().selection.ids(), &[local_a, local_b]);
+            assert_eq!(selection::controlled(guest.party_state()), local_a);
+            assert_eq!(host_id(guest.ecs(), local_b), Some(b));
+        }
+        frame.selection.clear();
+        assert_eq!(apply(guest.ecs_mut(), &frame), Ok(Some(local_a)));
+        assert_eq!(guest.party_state().selection.ids(), &[local_a]);
+        assert_eq!(guest.input().aim.aim().unwrap().generation, generation);
+        assert_eq!(
+            guest.take_told::<SelectionChanged>(),
+            [SelectionChanged { controlled: local_a }]
+        );
+        assert_eq!(guest.ecs().resource::<Messages<CameraTarget>>().len(), 1);
+
+        guest.input_mut().aim.end();
+        frame.aim = None;
+        frame.actor = Some(b);
+        frame.selection = vec![b, a];
+        assert_eq!(apply(guest.ecs_mut(), &frame), Ok(Some(local_b)));
+        assert_eq!(guest.party_state().selection.ids(), &[local_b, local_a]);
+        assert_eq!(
+            guest.take_told::<SelectionChanged>(),
+            [SelectionChanged { controlled: local_b }]
+        );
+        assert_eq!(guest.ecs().resource::<Messages<CameraTarget>>().len(), 2);
+    }
+
+    #[test]
+    fn unresolved_group_member_cannot_partially_replace_the_selection() {
+        let (mut host, a, b) = game(false);
+        let (mut guest, _, _) = game(true);
+        membership::set_follower_state(&mut host, b, membership::ACTIVE);
+        let mut frame = capture(host.ecs(), Some(a), false).unwrap();
+        frame.selection = vec![a, b];
+        assert!(frame.valid());
+        assert!(apply(guest.ecs_mut(), &frame).is_err());
+        assert_eq!(guest.party_state().selection.ids(), &[guest.hero()]);
     }
 
     #[test]

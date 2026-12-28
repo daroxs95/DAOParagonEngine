@@ -24,7 +24,7 @@ use tokio::{
 };
 
 pub(super) const PREFIX: &str = "DAO3:";
-const ALPN: &[u8] = b"paragon/dao/native/5";
+const ALPN: &[u8] = b"paragon/dao/native/6";
 const CONNECT: Duration = Duration::from_secs(25);
 const STARTUP: Duration = Duration::from_secs(90);
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;

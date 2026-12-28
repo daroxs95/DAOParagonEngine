@@ -108,6 +108,22 @@ const TRAINING_MOVE: i32 = 0x431;
 /// drag's list 0x007121E0, 0x006377E0 for a controlled creature leaving), whose slots are their party indices less one.
 pub fn group_move(game: &mut Game<'_>, point: Vec3, run: bool) {
     let leader = controlled(game.world.party_state());
+    move_selected(game, point, run, leader, None);
+}
+
+/// Issue the same formation order for the guest without replacing the local player's selection.
+#[cfg(feature = "coop")]
+pub fn guest_group_move(game: &mut Game<'_>, point: Vec3, run: bool, group: &[u32]) {
+    if let Some(&leader) = group.first()
+        && group
+            .iter()
+            .all(|&id| crate::game::party::GuestControlled::owns(game.world, id))
+    {
+        move_selected(game, point, run, leader, Some(group));
+    }
+}
+
+fn move_selected(game: &mut Game<'_>, point: Vec3, run: bool, leader: u32, group: Option<&[u32]>) {
     let (Some(_), Some(l_place)) = (game.world.get(leader), game.world.place(leader)) else {
         return;
     };
@@ -150,7 +166,14 @@ pub fn group_move(game: &mut Game<'_>, point: Vec3, run: bool) {
     // (`GetSelectionFiltered(0x81)` at 0x00638A48). With none left nobody is ordered, the controlled creature neither
     // (0x00638A53, 0x00638A62); with any left the controlled creature is ordered all the same, left out or not
     // (0x00638A86), and the count and the last creature below are the filtered list's.
-    let movers = selection::selection_filtered(game.world, game.tables, IMMOBILE);
+    let movers = match group {
+        None => selection::selection_filtered(game.world, game.tables, IMMOBILE),
+        Some(ids) => ids
+            .iter()
+            .copied()
+            .filter(|&id| crate::game::effects::queries::effects_flags(game.world, game.tables, id) & IMMOBILE == 0)
+            .collect(),
+    };
     if movers.is_empty() {
         return;
     }
@@ -165,7 +188,8 @@ pub fn group_move(game: &mut Game<'_>, point: Vec3, run: bool) {
     } else {
         way.normalized()
     };
-    if orientation.dot(way) < 0.0 {
+    // The global follow record belongs to the host's formation.
+    if group.is_none() && orientation.dot(way) < 0.0 {
         flip_sides(game.world);
     }
     let at = |position| Location {

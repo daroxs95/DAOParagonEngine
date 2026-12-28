@@ -54,6 +54,8 @@ pub use formation::{
 };
 pub(crate) use formation::{slot_length, slot_location, slot_raw, would_be_location};
 pub use movement::{MOVE_DELAY, QueuedMove, issue_move, queue_move_to_location};
+#[cfg(feature = "coop")]
+pub use player_orders::guest_group_move;
 pub use player_orders::{CLICK_SOUND, CLICK_SOUND_INDEX, MovePressed, group_move, move_click, move_destination};
 use update::PERIOD;
 pub(crate) use update::follow_update;

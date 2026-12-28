@@ -13,7 +13,11 @@ use paragon_core::gui::controller::ControllerPreference;
 use paragon_core::input::{bindings::held_cursor_point, tables::NumberedInput};
 
 use crate::camera::GameCamera;
-use crate::input::{InputSet, Inputs, KeyMessage, UnderCursor, controller::ControllerConfig, controls::Pointer};
+use crate::input::{
+    InputSet, Inputs, KeyMessage, UnderCursor,
+    controller::ControllerConfig,
+    controls::{DragBox, Pointer},
+};
 use crate::scripting::rules;
 use crate::vector::ToGlam;
 
@@ -39,6 +43,9 @@ pub(crate) struct GuestControls {
     frame: Input,
     enabled: bool,
     click: bool,
+    /// Only a press that began in the world can start the native selection box.
+    box_press: bool,
+    box_release: Option<DragBox>,
     /// Only the host chooses to begin targeting. This window owns the cursor and mark.
     aim: Option<GuestAim>,
     #[cfg(feature = "gui")]
@@ -46,7 +53,9 @@ pub(crate) struct GuestControls {
     #[cfg(feature = "gui")]
     pub(crate) clicked_slot: Option<u8>,
     #[cfg(feature = "gui")]
-    clicked_companion: Option<u8>,
+    clicked_companion: Option<(u8, bool)>,
+    #[cfg(feature = "gui")]
+    clicked_all: bool,
     #[cfg(feature = "gui")]
     click_owner: Option<u32>,
     #[cfg(feature = "gui")]
@@ -152,6 +161,7 @@ pub(super) fn install(app: &mut App) {
             books: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("guest"),
             pointer: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("pointer"),
             targeting: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("targeting"),
+            group: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("group"),
             gear: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("gear"),
             ..default()
         }),
@@ -175,6 +185,7 @@ struct Playback {
     books: bool,
     pointer: bool,
     targeting: bool,
+    group: bool,
     gear: bool,
 }
 
@@ -183,6 +194,27 @@ impl Playback {
         let before = self.elapsed;
         self.elapsed += seconds.min(0.1);
         keys.reset_all();
+        if self.group {
+            if (6.0..7.5).contains(&self.elapsed) || (13.5..14.6).contains(&self.elapsed) {
+                keys.press(KeyCode::KeyW);
+            }
+            if (16.5..17.6).contains(&self.elapsed) {
+                keys.press(KeyCode::ShiftLeft);
+            }
+            for (at, modifier, key) in [
+                (11., Some(KeyCode::ShiftLeft), KeyCode::F3),
+                (13., Some(KeyCode::ControlLeft), KeyCode::KeyA),
+                (15., None, KeyCode::Equal),
+            ] {
+                if before < at && self.elapsed >= at {
+                    if let Some(modifier) = modifier {
+                        keys.press(modifier);
+                    }
+                    keys.press(key);
+                }
+            }
+            return;
+        }
         if self.gear {
             if before < 1. && self.elapsed >= 1. {
                 keys.press(KeyCode::KeyI);
@@ -271,7 +303,12 @@ pub(super) fn test_slot(world: &mut World, slot: u8) {
 impl GuestControls {
     #[cfg(feature = "gui")]
     pub(crate) fn menu_mouse_down(&self) -> bool {
-        self.buttons.pressed(MouseButton::Left)
+        !self.box_press && self.buttons.pressed(MouseButton::Left)
+    }
+
+    #[cfg(feature = "gui")]
+    pub(super) fn select_all_clicked(&mut self) {
+        self.clicked_all = self.quickbar_click && self.aim.is_none();
     }
 
     /// Keep a private copy of pressed keys. The local game's buttons remain neutral
@@ -303,7 +340,7 @@ impl GuestControls {
             }
         }
         if let Some(test) = &mut self.test {
-            if !test.pointer && !test.targeting {
+            if !test.pointer && !test.targeting && !test.group {
                 self.buttons.reset_all();
             }
             let advance = self.playing || ((test.books || test.pointer || test.targeting) && test.elapsed > 0.);
@@ -316,13 +353,35 @@ impl GuestControls {
             self.buttons.reset_all();
         }
         self.enabled = !unfocused
-            && !self.held.any_pressed([
-                KeyCode::ControlLeft,
-                KeyCode::ControlRight,
-                KeyCode::SuperLeft,
-                KeyCode::SuperRight,
-            ]);
+            && !self.held.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
+            && (!self.control() || (self.held.just_pressed(KeyCode::KeyA) && !self.force_self()));
         if self.enabled { wheel } else { 0.0 }
+    }
+
+    fn control(&self) -> bool {
+        self.held.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+    }
+
+    fn inclusive(&self) -> bool {
+        self.held.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+    }
+
+    /// Let the regular drag system project the party, mark creatures and draw its
+    /// outline. Take the finished box before that system commits a local selection.
+    fn capture_box(&mut self, drag: Option<&mut DragBox>, over_gui: bool, orbit: bool) {
+        let allowed = self.playing && self.enabled && self.aim.is_none() && !self.force_self() && !orbit;
+        if self.buttons.just_pressed(MouseButton::Left) {
+            self.box_press = allowed && !over_gui;
+        }
+        if !allowed || !self.buttons.pressed(MouseButton::Left) {
+            self.box_press = false;
+            if let Some(drag) = drag.filter(|d| d.dragging()) {
+                let finished = std::mem::take(drag);
+                if allowed && self.buttons.just_released(MouseButton::Left) {
+                    self.box_release = Some(finished);
+                }
+            }
+        }
     }
 
     // ForceSelfTarget is the Alt modifier in the PC input table (0x10400000).
@@ -335,13 +394,16 @@ impl GuestControls {
 
         let keys = &self.held;
         let force_self = self.force_self();
+        let inclusive = self.inclusive();
         let camera = [
             (keys.pressed(KeyCode::KeyQ), N::MoveCameraLeft),
             (keys.pressed(KeyCode::KeyE), N::MoveCameraRight),
             (keys.pressed(KeyCode::ArrowUp), N::ControlCameraIncreasePitch),
             (keys.pressed(KeyCode::ArrowDown), N::ControlCameraDecreasePitch),
-            (keys.pressed(KeyCode::Equal), N::ControlCameraZoomIn),
+            (keys.pressed(KeyCode::NumpadAdd), N::ControlCameraZoomIn),
             (keys.pressed(KeyCode::Minus), N::ControlCameraZoomOut),
+            (self.box_press && !inclusive, N::DragSelect),
+            (self.box_press && inclusive, N::InclusiveDragSelect),
             (self.buttons.pressed(MouseButton::Right), N::CameraControlMode),
             (
                 self.aim.is_some() && self.buttons.pressed(MouseButton::Left),
@@ -357,7 +419,8 @@ impl GuestControls {
         self.click = self.enabled && !force_self && !dragging && self.buttons.just_released(MouseButton::Right);
         #[cfg(feature = "gui")]
         {
-            self.quickbar_click = self.enabled && self.buttons.just_released(MouseButton::Left);
+            self.quickbar_click =
+                self.enabled && self.box_release.is_none() && self.buttons.just_released(MouseButton::Left);
         }
         let axis =
             |positive, negative| i8::from(keys.pressed(positive)) as f32 - i8::from(keys.pressed(negative)) as f32;
@@ -375,6 +438,12 @@ impl GuestControls {
                 slot,
                 ability: slot.is_some(),
                 force_self: slot.is_some(),
+                ..default()
+            }
+        } else if self.enabled && (self.control() || keys.just_pressed(KeyCode::Equal)) {
+            // Ctrl+A is the only Ctrl chord enabled above. It must not also strafe.
+            Input {
+                toggle_all: self.aim.is_none(),
                 ..default()
             }
         } else if self.enabled {
@@ -410,6 +479,8 @@ fn capture(
     mut inputs: ResMut<Inputs>,
     mut messages: MessageWriter<KeyMessage>,
     camera: Option<Res<GameCamera>>,
+    mut drag: Option<ResMut<DragBox>>,
+    hover: Option<Res<crate::ui::hud::PointerOverGui>>,
     time: Res<Time<Real>>,
     #[cfg(feature = "gui")] tree: Option<Res<crate::ui::gui::SharedTree>>,
     #[cfg(feature = "gui")] mut commands: Commands,
@@ -423,6 +494,30 @@ fn capture(
             super::menu_test::targeting_stills(elapsed, &mut commands);
         }
         super::menu_test::pointer(elapsed, test.targeting, &mut commands, &mut controls.buttons);
+    }
+    #[cfg(feature = "gui")]
+    if let Some(test) = controls.test.as_ref().filter(|test| test.group) {
+        let elapsed = test.elapsed;
+        super::menu_test::group_stills(elapsed, &mut commands);
+        // Simulate only the guest pointer on the 960 x 540 test window.
+        let (x, y) = if elapsed >= 16.4 {
+            (30., 148.)
+        } else if elapsed >= 8.4 {
+            (30., 88.)
+        } else {
+            let t = f64::from((elapsed - 2.).clamp(0., 1.));
+            (85. + 845. * t, 42. + 451. * t)
+        };
+        commands.queue(move |world: &mut World| {
+            world
+                .resource_mut::<crate::ui::gui::remote_hooks::GuiInput>()
+                .point(x, y);
+        });
+        if (2.0..5.0).contains(&elapsed) || (9.0..9.25).contains(&elapsed) || (17.0..17.25).contains(&elapsed) {
+            controls.buttons.press(MouseButton::Left);
+        } else {
+            controls.buttons.release(MouseButton::Left);
+        }
     }
     // Retain window close, resize, focus, motion and the native camera's own picks.
     // Ruffle also receives raw keyboard text and mouse buttons outside the mapper.
@@ -472,14 +567,14 @@ fn capture(
         }
         if menu {
             controls.enabled = false;
-            controls.map(&mut inputs, cursor, false);
-            return;
         }
     }
+    let over_gui = hover.is_some_and(|gui| gui.over || gui.targeted_player.is_some());
+    controls.capture_box(drag.as_deref_mut(), over_gui, dragging);
     controls.map(&mut inputs, cursor, dragging);
-    if wheel > 0.0 {
+    if controls.enabled && wheel > 0.0 {
         messages.write(KeyMessage::CameraZoomIn);
-    } else if wheel < 0.0 {
+    } else if controls.enabled && wheel < 0.0 {
         messages.write(KeyMessage::CameraZoomOut);
     }
 }
@@ -542,9 +637,23 @@ pub(crate) fn record_click(world: &mut World, slot: Option<u8>, portraits: bool)
     });
     if let Some(mut guest) = world.get_resource_mut::<GuestControls>() {
         guest.clicked_slot = slot;
-        guest.clicked_companion = switch;
+        guest.clicked_companion = switch.map(|index| (index, guest.inclusive()));
         guest.clicked_pick = picked;
     }
+}
+
+/// Network slots follow the portrait bar. The host checks availability again.
+fn group_mask(world: &World, drag: &DragBox) -> Option<u8> {
+    let game = rules::rules(world);
+    let members = paragon_core::game::party::party_bar::party_bar(game).members;
+    let ids = drag.inside();
+    let mask = members.iter().take(4).enumerate().fold(
+        0u8,
+        |mask, (i, id)| {
+            if ids.contains(id) { mask | (1 << i) } else { mask }
+        },
+    );
+    (mask != 0).then_some(mask)
 }
 
 /// Called once each frame by the guest transport. The local camera's heading uses
@@ -568,16 +677,22 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
     let controls = &mut *controls;
     let mut input = std::mem::take(&mut controls.frame);
     let click = std::mem::take(&mut controls.click);
+    let drag = controls.box_release.take();
+    let mut toggle = input.companion.filter(|_| controls.inclusive());
     controls.playing = can_act && controls.enabled && yaw.is_finite() && actor.is_some();
     let aim = controls.aim.filter(|a| Some(a.caster) == actor.map(|a| a.id));
     #[cfg(feature = "gui")]
     {
         let clicked = controls.clicked_slot.take();
         let portrait = controls.clicked_companion.take();
+        let all = std::mem::take(&mut controls.clicked_all);
         let picked = controls.clicked_pick.take();
         if controls.playing && controls.click_owner == actor.map(|a| a.id) {
-            if let Some(index) = portrait.filter(|_| aim.is_none()) {
+            if all && aim.is_none() {
+                input.toggle_all = true;
+            } else if let Some((index, inclusive)) = portrait.filter(|_| aim.is_none()) {
                 input.companion = Some(index);
+                toggle = inclusive.then_some(index);
                 input.next = false;
             } else if clicked.is_some() {
                 input.slot = clicked;
@@ -627,6 +742,39 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
             yaw,
             pick: input.pick,
             pause: input.pause,
+            ..default()
+        };
+    }
+    if input.toggle_all || drag.is_some() || toggle.is_some() {
+        if aim.is_some() {
+            return Input::default();
+        }
+        if input.toggle_all {
+            return Input {
+                yaw,
+                toggle_all: true,
+                ..default()
+            };
+        }
+        if let Some(drag) = drag {
+            let inclusive = controls.inclusive();
+            let selection = group_mask(world, &drag);
+            if world.resource::<GuestControls>().test.as_ref().is_some_and(|t| t.group) {
+                eprintln!("NATIVE guest box slots={selection:?} inside={:?}", drag.inside());
+            }
+            return Input {
+                yaw,
+                selection,
+                inclusive: inclusive && selection.is_some(),
+                ..default()
+            };
+        }
+        // The host applies each modifier to its current selection, including clicks
+        // that are still in flight when the next portrait is pressed.
+        return Input {
+            yaw,
+            companion: toggle,
+            inclusive: true,
             ..default()
         };
     }
@@ -740,6 +888,88 @@ mod tests {
             assert_eq!(controls.frame.companion, None);
             controls.held.reset_all();
         }
+    }
+
+    fn press(w: &mut Rules, codes: &[KeyCode]) -> Input {
+        let mut controls = w.ecs_mut().resource_mut::<GuestControls>();
+        controls.held.reset_all();
+        let events: Vec<_> = codes
+            .iter()
+            .map(|&code| WindowEvent::KeyboardInput(key(code)))
+            .collect();
+        controls.read(events.iter(), true, 0.1);
+        controls.map(&mut Inputs::default(), (10, 10), false);
+        sample(w.ecs_mut(), true)
+    }
+
+    #[test]
+    fn shift_party_keys_send_independent_toggles_without_mutating_the_replica() {
+        let (mut w, id) = party();
+        let hero = w.hero();
+        let input = press(&mut w, &[KeyCode::ShiftLeft, KeyCode::F2, KeyCode::Tab]);
+        assert_eq!(input.companion, Some(2));
+        assert!(!input.next && input.inclusive);
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
+        assert!(!sample(w.ecs_mut(), true).changes_party());
+        assert!(press(&mut w, &[KeyCode::ShiftLeft, KeyCode::F1]).inclusive);
+        selection::set_selection_list(&mut w, &[id, hero], true);
+        assert!(press(&mut w, &[KeyCode::ShiftRight, KeyCode::F2]).inclusive);
+        assert_eq!(press(&mut w, &[KeyCode::F2]).companion, Some(2));
+    }
+
+    #[test]
+    fn select_all_chords_send_one_toggle_without_movement_or_leaking_other_shortcuts() {
+        let (mut w, id) = party();
+        for chord in [&[KeyCode::Equal][..], &[KeyCode::ControlLeft, KeyCode::KeyA]] {
+            let input = press(&mut w, chord);
+            assert!(input.toggle_all);
+            assert_eq!(input.direction(), [0., 0.]);
+            assert!(!sample(w.ecs_mut(), true).changes_party());
+        }
+        assert!(!press(&mut w, &[KeyCode::ControlRight, KeyCode::F2]).changes_party());
+        assert!(!press(&mut w, &[KeyCode::SuperLeft, KeyCode::KeyA]).changes_party());
+        aim_fixture(&mut w, id);
+        assert!(!press(&mut w, &[KeyCode::Equal]).changes_party());
+        assert!(!press(&mut w, &[KeyCode::ShiftLeft, KeyCode::F1]).changes_party());
+    }
+
+    #[test]
+    fn only_a_world_press_can_start_dragging_and_shift_extends_the_native_box() {
+        let mut controls = GuestControls {
+            playing: true,
+            enabled: true,
+            ..default()
+        };
+        let mut inputs = Inputs::default();
+        controls.buttons.press(MouseButton::Left);
+        controls.capture_box(None, true, false);
+        controls.buttons.clear();
+        controls.capture_box(None, false, false);
+        controls.map(&mut inputs, (100, 100), false);
+        assert!(!inputs.is_down(NumberedInput::DragSelect));
+        controls.buttons.reset_all();
+        controls.buttons.press(MouseButton::Left);
+        controls.capture_box(None, false, false);
+        controls.map(&mut inputs, (100, 100), false);
+        assert!(inputs.is_down(NumberedInput::DragSelect));
+        controls.held.press(KeyCode::ShiftRight);
+        controls.map(&mut inputs, (150, 150), false);
+        assert!(inputs.is_down(NumberedInput::InclusiveDragSelect));
+        assert!(!inputs.is_down(NumberedInput::DragSelect));
+        controls.read(std::iter::empty(), false, 0.1);
+        controls.capture_box(None, false, false);
+        assert!(!controls.box_press);
+        controls.enabled = true;
+        controls.aim = Some(GuestAim {
+            caster: 1,
+            generation: 1,
+            ability: 5,
+        });
+        controls.buttons.press(MouseButton::Left);
+        controls.capture_box(None, false, false);
+        controls.map(&mut inputs, (175, 175), false);
+        assert!(!inputs.is_down(NumberedInput::DragSelect));
+        assert!(inputs.is_down(NumberedInput::PrePerformAbility));
     }
 
     #[test]
@@ -942,6 +1172,43 @@ mod tests {
             assert!(!input.next && !input.ability);
             assert_eq!(sample(w.ecs_mut(), true).companion, None);
         }
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn shift_click_reads_the_modifier_at_release_for_world_and_portrait_and_the_party_button_is_remote() {
+        let (mut w, id) = party();
+        for portrait in [false, true] {
+            w.ecs_mut().insert_resource(crate::ui::hud::PointerOverGui {
+                targeted_player: portrait.then_some(id),
+                over: portrait,
+                ..default()
+            });
+            w.ecs_mut().insert_resource(UnderCursor::Object(id));
+            let mut controls = w.ecs_mut().resource_mut::<GuestControls>();
+            controls.quickbar_click = true;
+            controls.held.press(KeyCode::ShiftLeft);
+            sample(w.ecs_mut(), true);
+            record_click(w.ecs_mut(), None, portrait);
+            let mut controls = w.ecs_mut().resource_mut::<GuestControls>();
+            controls.quickbar_click = false;
+            controls.held.reset_all();
+            let input = sample(w.ecs_mut(), true);
+            assert_eq!(input.companion, Some(2));
+            assert!(input.inclusive);
+        }
+        w.ecs_mut().resource_mut::<GuestControls>().quickbar_click = true;
+        sample(w.ecs_mut(), true);
+        let tree = crate::ui::gui::SharedTree::default();
+        assert!(super::super::menus::consume(
+            &mut w,
+            &tree,
+            "Party.ToggleFullPartySelectMessage"
+        ));
+        w.ecs_mut().resource_mut::<GuestControls>().quickbar_click = false;
+        assert!(sample(w.ecs_mut(), true).toggle_all);
+        assert!(!sample(w.ecs_mut(), true).toggle_all);
+        assert_eq!(w.party_state().selection.ids(), &[w.hero()]);
     }
 
     #[cfg(feature = "gui")]

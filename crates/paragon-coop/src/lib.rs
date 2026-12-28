@@ -9,6 +9,7 @@ pub use snapshot::{Prop, Snapshot, Unit};
 pub use transport::{Client, GuestUpdate, Host};
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -184,6 +185,12 @@ pub struct Input {
     pub next: bool,
     /// One-based party-bar slot (F1 to F4), never an object ID.
     pub companion: Option<u8>,
+    /// Party-bar selection. Bit zero denotes slot 1 and bit three denotes slot 4.
+    pub selection: Option<u8>,
+    /// Shift toggles a single companion or adds the dragged slots to the current group.
+    pub inclusive: bool,
+    /// One press of the native select-all toggle, resolved against the host's current party.
+    pub toggle_all: bool,
     pub cycle_enemy: bool,
     /// Expected host companion at input time. Never authorizes taking a seat.
     pub caster: Option<u32>,
@@ -212,6 +219,9 @@ impl Default for Input {
             gear: None,
             next: false,
             companion: None,
+            selection: None,
+            inclusive: false,
+            toggle_all: false,
             cycle_enemy: false,
             caster: None,
             ability: false,
@@ -224,7 +234,17 @@ impl Default for Input {
 }
 
 impl Input {
+    pub fn changes_party(&self) -> bool {
+        self.next || self.companion.is_some() || self.selection.is_some() || self.toggle_all
+    }
+
     fn valid(self) -> bool {
+        let switches = [
+            self.next,
+            self.companion.is_some(),
+            self.selection.is_some(),
+            self.toggle_all,
+        ];
         let actions = [
             self.ability,
             self.attack,
@@ -237,7 +257,10 @@ impl Input {
             && self.y.abs() <= 1.
             && self.yaw.abs() <= 1000.
             && (3.0..=14.0).contains(&self.zoom)
-            && self.companion.is_none_or(|s| !self.next && (1..=4).contains(&s))
+            && switches.into_iter().filter(|&active| active).count() <= 1
+            && self.companion.is_none_or(|s| (1..=4).contains(&s))
+            && self.selection.is_none_or(|mask| (1..=0b1111).contains(&mask))
+            && (!self.inclusive || self.companion.is_some() || self.selection.is_some())
             && self.caster.is_none_or(object_id)
             && self.attack_target.is_none_or(|id| self.attack && object_id(id))
             && actions.into_iter().filter(|&active| active).count() <= 1
@@ -267,26 +290,49 @@ impl Input {
 }
 
 const STALE: Duration = Duration::from_millis(450);
+// At one change per 33 ms network tick, even a full queue fits within the freshness window.
+const MAX_PARTY_CHANGES: usize = 8;
 
 /// Taps survive a render tick between two network ticks, but not a load, a disconnect or a stall.
 #[derive(Default)]
 struct Controls {
     axes: Option<(Input, Instant)>,
     pause: Option<(Instant, bool, Option<u32>)>,
-    switch: Option<(Instant, Option<u8>)>,
+    switches: VecDeque<(Instant, Input)>,
     cycle_enemy: Option<Instant>,
     // Keep an action and its caster, modifiers and target together across neutral frames.
     action: Option<(Instant, Input)>,
 }
 
 impl Controls {
+    fn expire_switches(&mut self, now: Instant) {
+        while self
+            .switches
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STALE)
+        {
+            self.switches.pop_front();
+        }
+    }
+
     fn accept(&mut self, input: Input, now: Instant) {
+        if input.changes_party() {
+            // Shift, cycle and select-all depend on the result of earlier changes.
+            self.expire_switches(now);
+            if self.switches.len() >= MAX_PARTY_CHANGES {
+                return;
+            }
+            self.switches.push_back((now, input));
+            // A pending order for the old party must never be applied to the new group.
+            self.axes = None;
+            self.pause = None;
+            self.cycle_enemy = None;
+            self.action = None;
+            return;
+        }
         self.axes = Some((input, now));
         if let Some(desired) = input.pause {
             self.pause = Some((now, desired, input.caster));
-        }
-        if input.next || input.companion.is_some() {
-            self.switch = Some((now, input.companion));
         }
         if input.cycle_enemy {
             self.cycle_enemy = Some(now);
@@ -303,11 +349,20 @@ impl Controls {
     }
     fn poll(&mut self, now: Instant) -> Input {
         let fresh = |at: Instant| now.saturating_duration_since(at) < STALE;
+        // Send the change separately. Later taps keep their original caster and expiry.
+        self.expire_switches(now);
+        if let Some((_, switch)) = self.switches.pop_front() {
+            return Input {
+                next: switch.next,
+                companion: switch.companion,
+                selection: switch.selection,
+                inclusive: switch.inclusive,
+                toggle_all: switch.toggle_all,
+                ..Input::default()
+            };
+        }
         let mut input = self.axes.filter(|(_, t)| fresh(*t)).map(|(i, _)| i).unwrap_or_default();
         let pause = self.pause.take().filter(|(at, ..)| fresh(*at));
-        let switch = self.switch.take().filter(|(at, _)| fresh(*at));
-        input.next = matches!(switch, Some((_, None)));
-        input.companion = switch.and_then(|(_, slot)| slot);
         input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
         let pending = self.action.take().filter(|(at, _)| fresh(*at));
         let action = pending.map(|(_, i)| i).unwrap_or_default();

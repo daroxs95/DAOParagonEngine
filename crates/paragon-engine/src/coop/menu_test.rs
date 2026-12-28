@@ -50,7 +50,7 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
             let mut step = 0;
             app.add_systems(Last, move |host: Option<Res<Hosting>>, tree: Res<SharedTree>| {
                 let Some(host) = host else { return };
-                if host.preferred.is_none() || host.connection.is_none() {
+                if host.preferred[0].is_none() || host.connection.is_none() {
                     return;
                 }
                 let elapsed = began.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
@@ -138,7 +138,7 @@ fn save_and_reload(world: &mut World, mut test: Local<SaveTest>) {
         return;
     }
     if test.actor.is_none() {
-        test.actor = world.get_resource::<Hosting>().and_then(|host| host.preferred);
+        test.actor = world.get_resource::<Hosting>().and_then(|host| host.preferred[0]);
     }
     let Some(actor) = test.actor else { return };
     let age = test.start.get_or_insert_with(Instant::now).elapsed().as_secs();
@@ -222,6 +222,49 @@ struct TargetingStills {
     targeted: bool,
     idle: bool,
     after: bool,
+}
+
+#[derive(Resource, Default)]
+struct GroupStills {
+    camera: bool,
+    drag: bool,
+    selected: bool,
+}
+
+pub(super) fn group_stills(elapsed: f32, commands: &mut Commands) {
+    if (1.0..1.6).contains(&elapsed) {
+        commands.queue(|world: &mut World| {
+            if !std::mem::replace(&mut world.get_resource_or_init::<GroupStills>().camera, true)
+                && let Some(mut camera) = world.get_resource_mut::<crate::camera::GameCamera>()
+            {
+                let yaw = camera.yaw();
+                camera.set_view(Some(yaw + std::f32::consts::PI), None, Some(-1.));
+            }
+        });
+    }
+    let label = if (4.0..4.9).contains(&elapsed) {
+        "drag"
+    } else if (5.6..6.4).contains(&elapsed) {
+        "group"
+    } else {
+        return;
+    };
+    commands.queue(move |world: &mut World| {
+        let mut stills = world.get_resource_or_init::<GroupStills>();
+        let captured = if label == "drag" {
+            &mut stills.drag
+        } else {
+            &mut stills.selected
+        };
+        if std::mem::replace(captured, true) {
+            return;
+        }
+        let Some((path, _)) = &Settings::in_world(world).startup.screenshot else {
+            return;
+        };
+        let path = format!("{path}-{label}.png");
+        world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+    });
 }
 
 pub(super) fn targeting_stills(elapsed: f32, commands: &mut Commands) {

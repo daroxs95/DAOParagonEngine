@@ -11,6 +11,8 @@ pub struct Snapshot {
     pub area_tag: String,
     /// Host ID, resolved to a local active companion by the guest.
     pub actor: Option<u32>,
+    /// Controlled party members by host ID, primary actor first. Empty means the actor alone.
+    pub selection: Vec<u32>,
     /// Most recent equipment request and its authoritative outcome.
     pub equipment: Option<(u32, super::EquipmentResult)>,
     /// Host-issued targeting generation and the ability to aim on the guest's own cursor.
@@ -103,6 +105,15 @@ impl Snapshot {
         self.actor.is_some() && (!self.paused || self.tactical_pause)
     }
 
+    /// Controlled host IDs, including the primary for a single-actor capture.
+    pub fn selected(&self) -> &[u32] {
+        if self.selection.is_empty() {
+            self.actor.as_slice()
+        } else {
+            &self.selection
+        }
+    }
+
     pub fn valid_cooldown(ability: i32, tag: &str, left: f32, duration: f32) -> bool {
         (1..=super::MAX_TALENT_ID).contains(&ability)
             && label(tag, 192)
@@ -154,19 +165,27 @@ impl Snapshot {
         if !self.valid_abilities() {
             return false;
         }
+        let selected = self.selected();
+        if selected.len() > 4 || selected.first().copied() != self.actor {
+            return false;
+        }
         let mut ids = HashSet::with_capacity(self.units.len() + self.props.len());
         let mut hero = false;
-        let mut assigned = self.actor.is_none();
+        let mut assigned = 0;
         for unit in &self.units {
             if !unit.valid() || !ids.insert(unit.id) || unit.hero && hero {
                 return false;
             }
             hero |= unit.hero;
-            if self.actor == Some(unit.id) {
-                assigned = super::object_id(unit.id) && unit.party && !unit.dead && unit.hp >= 1.0;
+            if selected.contains(&unit.id) {
+                if !super::object_id(unit.id) || !unit.party || unit.dead || unit.hp < 1.0 {
+                    return false;
+                }
+                assigned += 1;
             }
         }
-        assigned && self.props.iter().all(|prop| prop.valid() && ids.insert(prop.id))
+        // Unit IDs are unique, so repeated or missing selections cannot reach the count.
+        assigned == selected.len() && self.props.iter().all(|prop| prop.valid() && ids.insert(prop.id))
     }
 }
 
@@ -178,6 +197,7 @@ mod tests {
     fn only_a_living_party_member_can_hold_the_guest_seat() {
         let mut frame = Snapshot::default();
         assert!(frame.valid());
+        assert!(frame.selected().is_empty());
         frame.actor = Some(7);
         assert!(!frame.valid());
         frame.units.push(Unit {
@@ -187,6 +207,7 @@ mod tests {
             ..Default::default()
         });
         assert!(frame.valid());
+        assert_eq!(frame.selected(), &[7]);
         frame.units[0].hero = true;
         assert!(frame.valid());
         frame.units[0].hero = false;
@@ -195,6 +216,48 @@ mod tests {
         frame.units[0].dead = false;
         frame.units[0].party = false;
         assert!(!frame.valid());
+    }
+
+    #[test]
+    fn group_selection_requires_distinct_living_party_members_and_primary_first() {
+        let mut frame = Snapshot {
+            actor: Some(3),
+            units: (1..=5)
+                .map(|id| Unit {
+                    id,
+                    hp: 10.,
+                    party: true,
+                    ..Unit::default()
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        for selection in [vec![], vec![3], vec![3, 1, 4, 2]] {
+            frame.selection = selection;
+            assert!(frame.valid());
+        }
+        for selection in [vec![1, 3], vec![1], vec![3, 3], vec![3, 8], vec![3, 1, 4, 2, 5]] {
+            frame.selection = selection;
+            assert!(!frame.valid());
+        }
+        frame.selection = vec![3, 1];
+        frame.actor = None;
+        assert!(!frame.valid());
+        frame.actor = Some(3);
+        frame.units[0].party = false;
+        assert!(!frame.valid());
+        frame.units[0].party = true;
+        frame.units[0].dead = true;
+        assert!(!frame.valid());
+        frame.units[0].dead = false;
+        frame.units[0].hp = 0.;
+        assert!(!frame.valid());
+        frame.units[0].hp = 10.;
+        for invalid in [0, u32::MAX] {
+            frame.units[0].id = invalid;
+            frame.selection[1] = invalid;
+            assert!(!frame.valid());
+        }
     }
 
     #[test]

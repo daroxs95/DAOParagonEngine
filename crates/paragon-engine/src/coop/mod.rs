@@ -105,7 +105,7 @@ pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
 #[derive(Resource)]
 struct Hosting {
     host: Host,
-    preferred: Option<u32>,
+    preferred: [Option<u32>; 4],
     connection: Option<u64>,
     last: Option<Instant>,
     area: Option<u32>,
@@ -148,7 +148,7 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
         Mode::Host(host) => {
             app.insert_resource(Hosting {
                 host,
-                preferred: None,
+                preferred: [None; 4],
                 connection: None,
                 last: None,
                 area: None,
@@ -366,7 +366,9 @@ fn host_frame(world: &mut World) {
             action: input,
         }),
     );
-    session.preferred = guest.actor.or(session.preferred);
+    if guest.actor.is_some() {
+        session.preferred = std::array::from_fn(|i| guest.selection.get(i).copied());
+    }
     // Let both writes from a drag arrive before refreshing the guest's save.
     // Never carry an item or level request across a change of actor or epoch.
     #[cfg(feature = "gui")]
@@ -374,8 +376,7 @@ fn host_frame(world: &mut World) {
         let result = if let Some(actor) = guest.actor
             && (!guest.paused || guest.tactical_pause)
             && input.caster == Some(actor)
-            && !input.next
-            && input.companion.is_none()
+            && !input.changes_party()
         {
             gear::apply(world, actor, action)
         } else {
@@ -418,6 +419,19 @@ fn host_frame(world: &mut World) {
         } else {
             Snapshot::default()
         };
+        if state.actor.is_some() && state.actor == guest.actor {
+            state.selection = guest
+                .selection
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    state
+                        .units
+                        .iter()
+                        .any(|u| u.id == id && u.party && !u.dead && u.hp >= 1.0)
+                })
+                .collect();
+        }
         state.tactical_pause = state.actor.is_some() && guest.tactical_pause;
         state.equipment = session.equipment;
         if state.accepts_input() {
@@ -469,10 +483,13 @@ fn load_next(world: &mut World, data: &[u8], epoch: u32) -> Result<(), String> {
 /// must not become an attack on the nearest creature or change companions.
 fn prepare_action(world: &World, mut keys: Input, state: &Snapshot) -> Input {
     use paragon_coop::AimPick;
-    if keys.next || keys.companion.is_some() {
+    if keys.changes_party() {
         return Input {
             next: keys.next,
             companion: keys.companion,
+            selection: keys.selection,
+            inclusive: keys.inclusive,
+            toggle_all: keys.toggle_all,
             ..Default::default()
         };
     }
@@ -678,7 +695,7 @@ impl Trace {
             && self.notice == state.message
             && self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(450))
             && !keys.attack
-            && !keys.next
+            && !keys.changes_party()
             && !keys.ability
             && keys.pick.is_none()
         {
@@ -696,7 +713,7 @@ impl Trace {
             .map(|p| p.to_array())
             .or_else(|| actor.and_then(|id| w.place(id)).map(|p| p.position.to_array()));
         eprintln!(
-            "NATIVE {role} tick={} units={} actor={actor:?} pos={position:?} camera={heading:.2} paused={} motion={:.1} next={} attack={} skill={} aim={:?} pick={:?} cooldowns={} {}",
+            "NATIVE {role} tick={} units={} actor={actor:?} pos={position:?} camera={heading:.2} paused={} motion={:.1} next={} attack={} skill={} aim={:?} pick={:?} cooldowns={} selected={:?} moving={:?} {}",
             state.world_ms,
             state.units.len(),
             state.paused,
@@ -707,6 +724,13 @@ impl Trace {
             state.aim,
             keys.pick,
             state.cooldowns.len(),
+            state.selected(),
+            state
+                .units
+                .iter()
+                .filter(|u| u.moving && state.selected().contains(&u.id))
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
             state.message
         );
     }

@@ -427,31 +427,206 @@ fn talent_requests_are_bounded_exclusive_and_consumed_once() {
 }
 
 #[test]
-fn companion_switches_coalesce_and_expire_like_other_taps() {
-    let now = Instant::now();
-    let mut keys = Controls::default();
-    let direct = Input {
-        companion: Some(4),
+fn group_mask_only_addresses_the_four_party_bar_slots() {
+    for mask in 0..=u8::MAX {
+        let group = Input {
+            selection: Some(mask),
+            ..Input::default()
+        };
+        assert_eq!(group.valid(), (1..=15).contains(&mask));
+        assert!(!Input { next: true, ..group }.valid());
+        assert!(
+            !Input {
+                companion: Some(1),
+                ..group
+            }
+            .valid()
+        );
+    }
+}
+
+#[test]
+fn select_all_is_an_exclusive_one_shot_switch() {
+    let toggle = Input {
+        toggle_all: true,
         ..Input::default()
     };
+    assert!(toggle.valid() && toggle.changes_party());
+    for mixed in [
+        Input { next: true, ..toggle },
+        Input {
+            companion: Some(2),
+            ..toggle
+        },
+        Input {
+            selection: Some(0b0110),
+            ..toggle
+        },
+    ] {
+        assert!(!mixed.valid());
+    }
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    keys.accept(toggle, now);
+    keys.accept(Input::default(), now);
+    assert!(keys.poll(now).toggle_all);
+    assert!(!keys.poll(now).changes_party());
+    keys.accept(toggle, now);
+    assert!(!keys.poll(now + STALE).changes_party());
+}
+
+#[test]
+fn group_changes_do_not_retarget_orders_or_repeat_after_a_neutral_frame() {
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    let group = Input {
+        selection: Some(0b1010),
+        ..Input::default()
+    };
+    keys.accept(
+        Input {
+            caster: Some(7),
+            walk: Some([10., 2., 0.]),
+            pause: Some(true),
+            cycle_enemy: true,
+            ..Input::default()
+        },
+        now,
+    );
+    keys.accept(group, now);
+    keys.accept(Input::default(), now);
+    let changed = keys.poll(now);
+    assert!(changed.valid() && changed.selection == group.selection);
+    assert!(changed.walk.is_none() && changed.pause.is_none() && !changed.cycle_enemy);
+    let idle = keys.poll(now);
+    assert!(idle.selection.is_none() && idle.walk.is_none() && idle.pause.is_none() && !idle.cycle_enemy);
+
+    keys.accept(group, now);
+    keys.accept(
+        Input {
+            caster: Some(8),
+            attack: true,
+            attack_target: Some(21),
+            ..Input::default()
+        },
+        now,
+    );
+    let first = keys.poll(now);
+    assert_eq!(first.selection, group.selection);
+    assert!(!first.attack && first.caster.is_none());
+    let order = keys.poll(now);
+    assert!(order.valid() && order.selection.is_none() && order.attack);
+    assert_eq!((order.caster, order.attack_target), (Some(8), Some(21)));
+    assert!(!keys.poll(now).attack);
+}
+
+#[test]
+fn shift_only_modifies_a_companion_or_group_selection() {
+    let shift = Input {
+        inclusive: true,
+        ..Input::default()
+    };
+    assert!(!shift.valid());
+    assert!(!Input { next: true, ..shift }.valid());
+    assert!(
+        !Input {
+            toggle_all: true,
+            ..shift
+        }
+        .valid()
+    );
+    assert!(
+        !Input {
+            attack: true,
+            caster: Some(7),
+            ..shift
+        }
+        .valid()
+    );
+}
+
+#[test]
+fn rapid_party_changes_arrive_in_order_across_both_control_queues() {
+    let now = Instant::now();
+    let mut guest = Controls::default();
+    let mut host = Controls::default();
+    let idle = Input::default();
+    let changes = [
+        Input {
+            companion: Some(2),
+            ..idle
+        },
+        Input {
+            companion: Some(4),
+            inclusive: true,
+            ..idle
+        },
+        Input {
+            selection: Some(0b0101),
+            inclusive: true,
+            ..idle
+        },
+        Input {
+            toggle_all: true,
+            ..idle
+        },
+        Input {
+            toggle_all: true,
+            ..idle
+        },
+        Input { next: true, ..idle },
+    ];
+    for change in changes {
+        assert!(change.valid());
+        guest.accept(change, now);
+        guest.accept(idle, now);
+    }
+    for _ in 0..changes.len() {
+        let sent = guest.poll(now);
+        assert!(sent.valid());
+        host.accept(sent, now);
+    }
+    assert!(!guest.poll(now).changes_party());
+    for expected in changes {
+        let received = host.poll(now);
+        assert!(received.valid());
+        assert_eq!(received.companion, expected.companion);
+        assert_eq!(received.selection, expected.selection);
+        assert_eq!(received.inclusive, expected.inclusive);
+        assert_eq!(received.toggle_all, expected.toggle_all);
+        assert_eq!(received.next, expected.next);
+    }
+    assert!(!host.poll(now).changes_party());
+}
+
+#[test]
+fn party_queue_preserves_earlier_taps_on_overflow_and_releases_stale_slots() {
+    let now = Instant::now();
+    let mut keys = Controls::default();
     let cycle = Input {
         next: true,
         ..Input::default()
     };
-    assert!(direct.valid());
-    keys.accept(cycle, now);
+    let direct = Input {
+        companion: Some(4),
+        ..Input::default()
+    };
+    for _ in 0..MAX_PARTY_CHANGES {
+        keys.accept(cycle, now);
+    }
     keys.accept(direct, now);
-    keys.accept(Input::default(), now);
-    let first = keys.poll(now);
-    assert_eq!(first.companion, Some(4));
-    assert!(!first.next);
-    assert_eq!(keys.poll(now).companion, None);
-    keys.accept(direct, now);
-    keys.accept(cycle, now);
-    let second = keys.poll(now);
-    assert!(second.next && second.companion.is_none());
-    keys.accept(direct, now);
-    assert_eq!(keys.poll(now + STALE).companion, None);
+    for _ in 0..MAX_PARTY_CHANGES {
+        assert!(keys.poll(now).next);
+    }
+    assert!(!keys.poll(now).changes_party());
+    for _ in 0..MAX_PARTY_CHANGES {
+        keys.accept(cycle, now);
+    }
+    keys.accept(direct, now + STALE);
+    assert_eq!(keys.poll(now + STALE).companion, Some(4));
+    keys.accept(cycle, now + STALE);
+    keys.accept(direct, now + STALE);
+    assert!(!keys.poll(now + STALE * 2).changes_party());
 }
 
 #[test]

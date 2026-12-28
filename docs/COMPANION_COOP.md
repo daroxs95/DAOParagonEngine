@@ -1,16 +1,16 @@
 # Native companion co-op
 
-Both players run the same Windows x64 build of **paragon.exe**. Each PC renders its own world, HUD and camera from a local installation of Dragon Age: Origins. Player 1 hosts the campaign. Player 2 can control one available party member at a time, including the hero. This is an experimental engine fork.
+Both players run the same Windows x64 build of **paragon.exe**. Each PC renders its own world, HUD and camera from a local installation of Dragon Age: Origins. Player 1 hosts the campaign. Player 2 can select and command multiple available party members together, including the hero. This is an experimental engine fork.
 
 ## Start from the game
 
-Open the **paragon.exe** in this build's **dist** folder. Choose **Multiplayer** on the title screen, then **Host Game**, **Join Game** or **Test on One PC**. The title window closes when the chosen launcher starts. Use the launcher window to select a save or enter the invite. The separate EXEs and test shortcut work too. Use the same new build on both PCs because the companion controls changed the network protocol.
+Open the **paragon.exe** in this build's **dist** folder. Choose **Multiplayer** on the title screen, then **Host Game**, **Join Game** or **Test on One PC**. The title window closes when the chosen launcher starts. Use the launcher window to select a save or enter the invite. The separate EXEs and test shortcut work too. Use the same new build on both PCs because group selection requires matching network versions.
 
 ## Try both windows on one PC
 
 1. Open the **dist** folder in the checkout, or extract the Windows ZIP into its own folder. Keep all three EXE files together.
 2. Double-click **Test two games.cmd**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
-3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. The host should see the companion move and keep its own camera. Click the Player 1 window to drive the host.
+3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. With two or more companions free, drag a box around them with the left mouse button. Right-click the ground and check that both move on Player 1’s screen. Click the Player 1 window to drive the host.
 4. Quit Player 1 to the desktop and let Player 2 and the launcher close automatically. The launcher clears both temporary profiles on normal exit. This local test discards progress, mutes the second game and only uses loopback.
 
 Use a save in a playable area with the hero selected and at least one other living, controllable party member. To try another save, open PowerShell in the folder containing the EXEs and run `.\companion-host.exe --pair 2` for the second newest. Replace 2 with any positive save index. Only the focused game receives keyboard input.
@@ -43,9 +43,13 @@ When the session ends, Player 2 sees **Session ended** for four seconds and the 
 | W A S D | Move relative to the guest camera |
 | Right-click | Move to a ground point, attack a hostile or interact with a world object |
 | Q / E or drag the right mouse button | Rotate the local camera |
-| Up / Down, mouse wheel or + / − | Tilt or zoom |
+| Up / Down, mouse wheel or numpad + / − | Tilt or zoom |
 | Tab | Cycle available party members |
 | F1–F4, a portrait or a character in the world | Select an available party member |
+| Left-drag in the world | Select available characters whose feet are inside the box |
+| Shift + left-drag | Add characters to your group |
+| Shift + click a portrait or character, or Shift + F1–F4 | Add or remove one character |
+| Ctrl+A, = or the party selection button | Select all available characters. Press again to keep only the lead |
 | Space | Pause or resume for both players |
 | 1 through 0, quickbar click or ability book | Use a spell, talent, sustained mode or usable quickbar item |
 | Left-click while aiming | Choose a world target, party portrait or ground point as allowed by that ability |
@@ -57,7 +61,9 @@ When the session ends, Player 2 sees **Session ended** for four seconds and the 
 | C / I | Open character records / inventory |
 | Esc | Cancel aiming, go back or open the guest's menu |
 
-**Choosing a character.** The host's selection takes priority. If both players choose the same character, Player 2 switches to another eligible member or waits. Have Player 1 select a companion alone to free the hero. Selecting the entire party on Player 1 leaves nobody free for Player 2.
+**Group orders.** WASD moves the selected group. Right-click the ground for a formation move or an enemy for a group attack. The lead character keeps the camera and uses the quickbar, inventory, abilities and interactions. Click a single portrait to go back to one character. Cancel an active targeting cursor before selecting a group.
+
+**Choosing a character.** The host's selection takes priority. If Player 1 takes a member of Player 2's group, the others stay selected. If nobody in the group is available, Player 2 switches to another eligible member or waits. Have Player 1 select a companion alone to free the hero. Selecting the entire party on Player 1 leaves nobody free for Player 2.
 
 **Using an ability.** The host runs the game's normal ability and targeting rules for the character you control. Self-casts can activate immediately. If a cursor appears, choose a valid target or press **Esc** or right-click to cancel. A portrait click while aiming targets that person. Try choosing a friendly spell and clicking a party portrait in a quiet area. Combat, equipment, resource and cooldown requirements still apply.
 
@@ -69,7 +75,7 @@ When the session ends, Player 2 sees **Session ended** for four seconds and the 
 
 The host runs AI, movement, combat and campaign scripts. On connection the guest loads the chosen save and maps host IDs onto matching local actors. While playing, the host sends positions, facing, health, stamina, combat state and animation information for the party and nearby creatures, up to 128 total. The guest sends bounded control inputs. The game sends about 30 updates per second. The launchers carry the local game traffic between PCs over an encrypted stream. Stale movement expires. Each checkpoint starts a fresh sequence of inputs.
 
-Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the host requests a refresh while both players are in play. This reloads the guest's view and briefly pauses the host. It keeps the guest's camera angle and returns them to their chosen companion if the companion is still eligible. Use it if doors, new creatures or local scenery differ. Live quest changes, conversations, cutscenes, spawned objects, visual effects and audio cues are incomplete. Long sessions, travel between areas and internet latency need more testing. Save into a separate slot.
+Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the host requests a refresh while both players are in play. This reloads the guest's view and briefly pauses the host. It keeps the guest's camera angle and restores the members of their group who are still eligible. Use it if doors, new creatures or local scenery differ. Live quest changes, conversations, cutscenes, spawned objects, visual effects and audio cues are incomplete. Long sessions, travel between areas and internet latency need more testing. Save into a separate slot.
 
 ## Troubleshooting
 
