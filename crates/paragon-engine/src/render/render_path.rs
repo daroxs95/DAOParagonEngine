@@ -598,6 +598,8 @@ fn supported_sample_counts(flags: impl Fn(TextureFormat) -> TextureFormatFeature
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct GameMsaa<'w> {
+    #[cfg(all(windows, feature = "coop", feature = "gui"))]
+    tree: Option<Res<'w, crate::ui::gui::SharedTree>>,
     adapter: Option<Res<'w, RenderAdapter>>,
     device: Option<Res<'w, RenderDevice>>,
     enhancements: Option<Res<'w, crate::render::enhancements::GraphicsEnhancements>>,
@@ -621,6 +623,22 @@ impl GameMsaa<'_> {
     pub(crate) fn supported_samples(&self) -> Option<Vec<i32>> {
         self.device.as_ref()?;
         Some(supported_sample_counts(|format| self.format_flags(format)))
+    }
+
+    /// Camera creation and upscaler changes must see the active session settings.
+    /// The INI can still contain the original game's high-resolution MSAA level.
+    /// Options Apply holds the tree lock and calls select directly instead.
+    pub(crate) fn select_saved(&self, path: Option<&std::path::Path>) -> Msaa {
+        #[cfg(all(windows, feature = "coop", feature = "gui"))]
+        if let Some(tree) = &self.tree {
+            let tree = tree.lock();
+            if tree.options.loaded() {
+                let saved = tree.options.saved();
+                drop(tree);
+                return self.select(&saved);
+            }
+        }
+        self.select(&crate::ui::options::load_from(path))
     }
 
     pub(crate) fn select(&self, options: &paragon_core::gui::panels::options::Options) -> Msaa {
@@ -664,9 +682,7 @@ fn set_up_cameras(
         set_camera_frame_space(&mut camera);
         camera.insert((
             CameraMainTextureUsages::default().with(TextureUsages::COPY_DST),
-            msaa.select(&crate::ui::options::load_from(
-                settings.as_ref().and_then(|s| s.options_file.as_deref()),
-            )),
+            msaa.select_saved(settings.as_ref().and_then(|s| s.options_file.as_deref())),
             ShadowFilteringMethod::Hardware2x2,
             // The game's frame effects, the grade among them (frame.rs).
             crate::render::frame::GameFrameEffects,

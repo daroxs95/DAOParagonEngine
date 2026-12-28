@@ -153,8 +153,12 @@ impl Options {
             }
         }
 
+        // A temporary startup mode can differ from the INI in both dimensions.
+        // If a player changes just one of them, persist the selected pair together.
+        const SIZE: [&str; 2] = ["VideoOptions.ResolutionWidth", "VideoOptions.ResolutionHeight"];
+        let resized = SIZE.iter().any(|key| self.game.get(*key) != self.values.get(*key));
         let updates = self.values.iter().filter(|(k, v)| {
-            self.game.get(*k) != Some(*v)
+            (self.game.get(*k) != Some(*v) || (resized && SIZE.contains(&k.as_str())))
                 && (DEFAULTS.iter().any(|d| d.1 == k.as_str()) || KEPT_EXTRA.contains(&k.as_str()))
         });
         for (k, v) in updates {

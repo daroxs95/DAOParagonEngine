@@ -8,8 +8,9 @@ on both PCs. Without the file, Find Game only searches the local network.
 Open paragon.exe and choose Multiplayer on the title screen.
 The Host Game tab opens first. Select a save to see its details.
 The game starts both networking helpers in the background as needed.
-Oversized startup resolutions fit in a window up to 1920 x 1080.
-If the game slows after loading, try 1600 x 900 in Options > Video.
+If your saved width exceeds 1920 or height exceeds 1080, the game opens
+in a window up to 1600 x 900 with scene anti-aliasing off. This leaves
+your original settings intact. Adjust them in Options > Video.
 
 TRY IT HERE
 Choose Multiplayer > Test on One PC > Start Test. This opens two games with

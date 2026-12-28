@@ -913,9 +913,7 @@ fn sync_bevy_super_resolution(
                 bevy::render::camera::TemporalJitter,
                 bevy::render::camera::MipBias,
             )>();
-            let restored_msaa = msaa.select(&crate::ui::options::load_from(
-                settings.as_ref().and_then(|s| s.options_file.as_deref()),
-            ));
+            let restored_msaa = msaa.select_saved(settings.as_ref().and_then(|s| s.options_file.as_deref()));
             commands.entity(entity).insert(restored_msaa);
         }
     }

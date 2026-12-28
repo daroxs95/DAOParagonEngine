@@ -529,12 +529,15 @@ pub(super) fn fit_coop_startup(options: &mut paragon_core::gui::panels::options:
     if env_size.and_then(parse_size_override).is_some() || (width <= 1920 && height <= 1080) {
         return;
     }
-    let scale = (1920.0 / f64::from(width)).min(1080.0 / f64::from(height));
+    // Leave standard 1080p profiles alone. On oversized profiles, leave room for
+    // the loaded area and HUD. Even 2x scene MSAA can exhaust the remaining budget.
+    let scale = (1600.0 / f64::from(width)).min(900.0 / f64::from(height));
     let fit = |length: u32| ((f64::from(length) * scale).round() as u32).max(200);
     options.set("VideoOptions.ResolutionWidth", &fit(width).to_string());
     options.set("VideoOptions.ResolutionHeight", &fit(height).to_string());
     // An exclusive mode can snap back to the desktop resolution on some monitors.
     options.set("VideoOptions.FullScreen", "0");
+    options.set("VideoOptions.AntialiasingLevel", "0");
     // Establish the live, Cancel and change-detection baselines together. This
     // serializes in memory so committing an unrelated setting keeps the original INI.
     let _ = options.commit_into(None);
@@ -879,21 +882,25 @@ mod tests {
     fn coop_startup_fits_inherited_size_and_leaves_explicit_sizes_alone() {
         use paragon_core::gui::panels::options::Options;
         for (size, override_size, expected, windowed) in [
-            ((3840, 2160), None, (1920, 1080), true),
-            ((3440, 1440), None, (1920, 804), true),
-            ((2560, 1600), None, (1728, 1080), true),
-            ((2560, 1440), Some("invalid"), (1920, 1080), true),
+            ((3840, 2160), None, (1600, 900), true),
+            ((3440, 1440), None, (1600, 670), true),
+            ((2560, 1600), None, (1440, 900), true),
+            ((2560, 1440), Some("invalid"), (1600, 900), true),
             ((1920, 1080), None, (1920, 1080), false),
             ((1280, 720), None, (1280, 720), false),
             ((3840, 2160), Some("2560,1440"), (2560, 1440), false),
             ((3840, 2160), Some("960,540"), (960, 540), false),
         ] {
             let ini = format!(
-                "[VideoOptions]\nFullScreen=1\nResolutionWidth={}\nResolutionHeight={}\n",
+                "[VideoOptions]\nFullScreen=1\nResolutionWidth={}\nResolutionHeight={}\nAntialiasingLevel=8\n",
                 size.0, size.1
             );
             let mut options = Options::from_texts(Some(&ini), None);
             fit_coop_startup(&mut options, override_size);
+            assert_eq!(
+                options.saved().number("VideoOptions.AntialiasingLevel"),
+                if windowed { 0.0 } else { 8.0 }
+            );
             let selected = window_size(&options, override_size);
             assert_eq!(selected, UVec2::new(expected.0, expected.1));
             let mut app = App::new();
@@ -911,22 +918,44 @@ mod tests {
 
     #[cfg(all(windows, feature = "coop"))]
     #[test]
+    fn coop_startup_persists_both_dimensions_of_a_chosen_mode() {
+        use paragon_core::gui::panels::options::Options;
+        let ini = "[VideoOptions]\nResolutionWidth=2560\nResolutionHeight=1600\n";
+        for (key, value, expected) in [
+            ("VideoOptions.ResolutionWidth", "1600", (1600, 900)),
+            ("VideoOptions.ResolutionHeight", "1080", (1440, 1080)),
+        ] {
+            let mut options = Options::from_texts(Some(ini), None);
+            fit_coop_startup(&mut options, None);
+            assert_eq!(options.resolution(), (1440, 900));
+            options.set(key, value);
+            let merged = options.commit_options_message_into(Some(ini));
+            assert_eq!(Options::from_texts(Some(&merged), None).resolution(), expected);
+        }
+    }
+
+    #[cfg(all(windows, feature = "coop"))]
+    #[test]
     fn coop_startup_does_not_save_the_fit_or_block_a_later_video_change() {
         use paragon_core::gui::panels::options::{DisplayChange, Options};
-        let ini = "[VideoOptions]\nFullScreen=1\nResolutionWidth=3840\nResolutionHeight=2160\n";
+        let ini = "[VideoOptions]\nFullScreen=1\nResolutionWidth=3840\nResolutionHeight=2160\nAntialiasingLevel=8\n";
         let mut options = Options::from_texts(Some(ini), None);
         fit_coop_startup(&mut options, None);
-        assert_eq!(options.saved().resolution(), (1920, 1080));
+        assert_eq!(options.saved().resolution(), (1600, 900));
+        assert_eq!(options.saved().number("VideoOptions.AntialiasingLevel"), 0.0);
         assert!(options.saved().display_mode().windowed);
         assert_eq!(options.changed_display(), None);
         options.set("VideoOptions.UseVSync", "1");
         let merged = options.commit_into(Some(ini));
         let persisted = Options::from_texts(Some(&merged), None);
         assert_eq!(persisted.resolution(), (3840, 2160));
+        assert_eq!(persisted.number("VideoOptions.AntialiasingLevel"), 8.0);
         assert!(!persisted.display_mode().windowed);
         options.set("VideoOptions.ResolutionWidth", "2560");
         options.set("VideoOptions.ResolutionHeight", "1440");
+        options.set("VideoOptions.AntialiasingLevel", "4");
         options.commit_options_message_into(Some(&merged));
+        assert_eq!(options.saved().number("VideoOptions.AntialiasingLevel"), 4.0);
         assert_eq!(
             options.take_display_change(),
             Some(DisplayChange::Mode(options.display_mode()))
