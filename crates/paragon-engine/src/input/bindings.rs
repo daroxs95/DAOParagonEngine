@@ -214,6 +214,19 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Only the local camera and cursor use the engine's inputs on a guest. Party orders
+    /// are sent to the authoritative host through the co-op controls.
+    #[cfg(feature = "coop")]
+    pub(crate) fn guest_camera(&mut self, cursor: (i32, i32), buttons: impl IntoIterator<Item = NumberedInput>) {
+        self.down.clear();
+        self.down.extend(buttons);
+        self.ints.clear();
+        self.floats.clear();
+        self.pairs.clear();
+        self.pairs.insert(NumberedInput::CursorPosition, cursor);
+        self.custom_down.clear();
+    }
+
     /// `IsDown` (0x00892340).
     pub fn is_down(&self, input: NumberedInput) -> bool {
         self.down.contains(&input)

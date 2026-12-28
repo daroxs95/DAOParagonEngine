@@ -99,6 +99,8 @@ pub(crate) fn stop_on_unpause(
 /// Optional read-only rules resources consulted by [`drive_leader`].
 #[derive(SystemParam)]
 pub(crate) struct SteeringRules<'w, 's> {
+    #[cfg(feature = "coop")]
+    guest: Option<Res<'w, crate::coop::controls::GuestControls>>,
     objects: Query<'w, 's, SteeredObject>,
     clock: Option<Res<'w, WorldClock>>,
     party: Option<Res<'w, PartyData>>,
@@ -128,6 +130,11 @@ pub(crate) struct SteeringRules<'w, 's> {
 /// a state with no way. A way ahead that cannot be walked is met by the capsule controller as any step is
 /// (`StepPosition`), the drive going on against it as the exe's does.
 pub(crate) fn drive_leader(scene: Option<Steering>, rules: SteeringRules, mut commands: Commands) {
+    // On a replica, turning the local camera must never queue a strafe or turn order.
+    #[cfg(feature = "coop")]
+    if rules.guest.is_some() {
+        return;
+    }
     let (Some(mut scene), Some(clock), Some(party), Some(mode)) = (
         scene,
         rules.clock.as_deref(),

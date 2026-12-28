@@ -846,6 +846,13 @@ fn drive_movies(
     let mod_invokes = scaleform
         .as_ref()
         .map_or_default(paragon_plugin::gui::ModScaleform::drain_invokes);
+    // Guest buttons are withheld from the movies. Read the rolled-over quickbar icon
+    // on a click and let the host validate the requested slot on its current bar.
+    #[cfg(feature = "coop")]
+    let mut guest_click = world
+        .get_resource::<crate::coop::controls::GuestControls>()
+        .filter(|guest| guest.quickbar_click)
+        .map(|_| None);
     // From here to the end of the movies' step the world is theirs to answer with.
     let lending = Lending::new(&lend, world, &mut keep.spare);
     let stepped = 'step: {
@@ -1501,6 +1508,19 @@ fn drive_movies(
                 continue;
             };
             let runs = pointer::runs_in_load(loading_task, pointer::scene_flags(&movie.name));
+            #[cfg(feature = "coop")]
+            if let Some(slot) = &mut guest_click
+                && movie.name == "quickbar"
+                && keep.pointer.front() == Some(i)
+            {
+                // The same rollover marker used in quickbar::Hover. No movie click or
+                // script callback is dispatched on the guest.
+                *slot = (1..=10u8).find(|n| {
+                    let path =
+                        format!("Quickbar.cm_mcQuickbar.QuickbarSlots_mc.Slot{n}_mc.m_CurrentAbility.m_ShowIntervalID");
+                    matches!(gui.get_variable(&path), ExternalValue::Number(id) if id != 0.0)
+                });
+            }
             // (The tree is locked once per observer scan and released before callbacks ask the hook for more.)
             let mut paperdoll_refresh = keep.stepped_frame[i];
             if runs {
@@ -1568,6 +1588,12 @@ fn drive_movies(
         true
     };
     drop(lending);
+    #[cfg(feature = "coop")]
+    if let Some(slot) = guest_click
+        && let Some(mut guest) = world.get_resource_mut::<crate::coop::controls::GuestControls>()
+    {
+        guest.clicked_slot = slot;
+    }
     ime_messages.clear();
     let ime_target = if stepped {
         active_ime_target(movies, &keep.open, keep.pointer.front())

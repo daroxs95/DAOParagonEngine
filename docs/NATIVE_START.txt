@@ -1,0 +1,35 @@
+PARAGON  /  NATIVE COMPANION CO-OP
+Windows x64  |  Experimental
+
+Both PCs need Dragon Age Origins installed with matching DLC. Keep the three
+EXE files together. Open paragon.exe directly for solo play.
+
+TRY IT HERE
+Double-click "Test two games.cmd". This starts two copies of the game with
+temporary profiles and the latest save. Click the Player 2 window. Hold W
+to move, Q to rotate and press Tab to change companions. Close both games
+to end the test. The second window is muted. Test progress is discarded.
+
+PLAY WITH A FRIEND
+1. Connect the two PCs to the same private Tailscale network.
+2. Player 1 backs up the save, opens companion-host.exe, selects a slot
+   and shares the private DAO2 invite with Player 2. Keep the launcher open.
+3. Player 2 opens companion-join.exe and pastes the invite. Both players
+   get their own game window and camera.
+
+Only play with a trusted friend. The guest receives a copy of the selected
+save and any refreshed checkpoints. The host can save progress. Use a
+separate slot. Guest profiles are temporary.
+
+PLAYER 2
+WASD moves. Q/E or right-drag rotates. Scroll zooms. Tab cycles companions.
+T cycles detected enemies. Space attacks the selected or nearest enemy.
+R requests an offensive ability.
+1 through 0 request individual offensive quickbar slots.
+
+PLAYER 1
+Select just the hero to let Player 2 take an active companion.
+Ctrl+Shift+F11 refreshes the guest's view. Ctrl+Shift+F12 ends co-op.
+
+Some world changes, scripted scenes and effects can differ between PCs.
+See COMPANION_COOP.md for setup, limits and troubleshooting.

@@ -32,11 +32,15 @@ use crate::{
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct GuestInput {
+    /// Host-only memory of the companion before a refresh. Never read from the wire.
+    pub preferred: Option<u32>,
     /// Camera-relative keys already rotated into game XY. Never a position supplied by a peer.
     pub direction: Vec2,
     pub cycle: bool,
+    pub cycle_enemy: bool,
     pub attack: bool,
     pub ability: bool,
+    pub slot: Option<u8>,
 }
 
 #[derive(Clone, Default)]
@@ -45,9 +49,9 @@ pub(super) struct GuestView {
     /// Feet in Bevy world coordinates.
     pub position: Vec3,
     pub name: String,
+    pub target: Option<String>,
     pub hp: f32,
     pub max_hp: f32,
-    pub ability: String,
     pub status: &'static str,
     pub paused: bool,
 }
@@ -70,6 +74,7 @@ struct Seat {
     entity: Entity,
     area: u32,
     generation: u32,
+    target: Option<u32>,
     walk: Option<Walk>,
     // Holding a direction across an attack must not immediately replace the order with a move.
     wait_for_neutral: bool,
@@ -114,36 +119,53 @@ fn choose(w: &Rules, area: u32, previous: Option<u32>, cycle: bool) -> Option<u3
 }
 
 fn nearest_enemy(w: &Rules, actor: u32) -> Option<u32> {
-    closest_hostile(w, actor, w.creature(actor)?.perception.perceived())
+    cycle_hostile(w, actor, w.creature(actor)?.perception.perceived(), None)
 }
 
-fn closest_hostile(w: &Rules, actor: u32, perceived: impl Iterator<Item = u32>) -> Option<u32> {
+fn cycle_hostile(w: &Rules, actor: u32, perceived: impl Iterator<Item = u32>, previous: Option<u32>) -> Option<u32> {
     let origin = w.place(actor)?;
-    perceived
-        .filter_map(|target| {
-            let p = w.place(target)?;
-            let distance = p.position.distance(origin.position);
-            (target != actor
-                && p.area == origin.area
-                && distance <= REACH
-                && !membership::in_party(w, target)
-                && w.activity(target).is_some_and(|a| a.is_active() && !a.destroy_pending)
-                && w.creature(target).is_some_and(|c| c.concealment.stealth_mode == 0)
-                && !w.creature_dead(target)
-                && combat::hostile_to(w, target, actor))
-            .then_some((target, distance))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(id, _)| id)
+    let candidates = perceived.filter_map(|target| {
+        let p = w.place(target)?;
+        let distance = p.position.distance(origin.position);
+        (target != actor
+            && p.area == origin.area
+            && distance <= REACH
+            && !membership::in_party(w, target)
+            && w.activity(target).is_some_and(|a| a.is_active() && !a.destroy_pending)
+            && w.creature(target).is_some_and(|c| c.concealment.stealth_mode == 0)
+            && !w.creature_dead(target)
+            && combat::hostile_to(w, target, actor))
+        .then_some((target, distance))
+    });
+    let order = |a: &(u32, f32), b: &(u32, f32)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+    let Some(previous) = previous else {
+        return candidates.min_by(order).map(|(id, _)| id);
+    };
+    let mut list: Vec<_> = candidates.collect();
+    list.sort_unstable_by(order);
+    let next = list.iter().position(|&(id, _)| id == previous).map_or(0, |i| i + 1);
+    list.get(next).or_else(|| list.first()).map(|&(id, _)| id)
+}
+
+fn refresh_target(w: &Rules, actor: u32, previous: Option<u32>, cycle: bool) -> Option<u32> {
+    let perception = &w.creature(actor)?.perception;
+    if cycle {
+        cycle_hostile(w, actor, perception.perceived(), previous)
+    } else {
+        // Check just the locked enemy between taps. Never retain a lost or hidden target.
+        let target = previous.filter(|&id| perception.perceives(id))?;
+        cycle_hostile(w, actor, std::iter::once(target), None)
+    }
 }
 
 /// Choose the first offensive talent or spell on the companion's current bar. Never accept
 /// arbitrary actions or grant new abilities, spend inventory or change the host's targeting mode.
-fn quick_ability(w: &Rules, data: &dyn Data, actor: u32) -> Option<(i32, i32)> {
+fn quick_ability(w: &Rules, data: &dyn Data, actor: u32, requested: Option<u8>) -> Option<(i32, i32)> {
     let bar = w.interface().quickbars.get(&actor)?;
     bar.slots.iter().find_map(|(&(page, slot), item)| {
         let id = item.ability;
         (page == bar.current
+            && requested.is_none_or(|key| (1..=10).contains(&key) && slot == i32::from(key) - 1)
             && !item.is_item()
             && id > 0
             && w.abilities(actor).is_some_and(|abilities| abilities.holds(id))
@@ -154,20 +176,28 @@ fn quick_ability(w: &Rules, data: &dyn Data, actor: u32) -> Option<(i32, i32)> {
     })
 }
 
-fn act(game: &mut Game<'_>, actor: u32, skill: bool) -> &'static str {
+fn act(game: &mut Game<'_>, actor: u32, locked: Option<u32>, skill: bool, requested: Option<u8>) -> &'static str {
     let flags = effects_flags(game.world, game.tables, actor);
     if flags & FLAG_DISABLE_INPUT != 0 || (!skill && flags & FLAG_DISABLE_COMBAT != 0) {
         return "Cannot act right now";
     }
-    let Some(target) = nearest_enemy(game.world, actor) else {
+    let Some(target) = locked.or_else(|| nearest_enemy(game.world, actor)) else {
         return "No enemy detected within 25 m";
     };
     if !skill {
         GuestControlled::attack(game, actor, target);
-        return "Attacking nearest enemy";
+        return if locked.is_some() {
+            "Attacking selected enemy"
+        } else {
+            "Attacking nearest enemy"
+        };
     }
-    let Some((slot, id)) = quick_ability(game.world, game.tables, actor) else {
-        return "No offensive ability on this quickbar";
+    let Some((slot, id)) = quick_ability(game.world, game.tables, actor, requested) else {
+        return if requested.is_some() {
+            "Choose an offensive ability in your quickbar"
+        } else {
+            "No offensive ability on this quickbar"
+        };
     };
     let mask = abi_base::target_type(game.tables, id).unwrap_or_default();
     if !ability::target_valid(game.world, actor, target, mask) || quickbar::quickslot_usable(game, actor, slot).is_err()
@@ -223,6 +253,15 @@ fn steer(game: &mut Game<'_>, actor: u32, direction: Vec2, now: i64) -> Option<W
 
 fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
     let now = rules::rules(world).world_ms();
+    if input.cycle_enemy || seat.target.is_some() {
+        seat.target = refresh_target(rules::rules(world), seat.actor, seat.target, input.cycle_enemy);
+        if input.cycle_enemy {
+            seat.notice = seat
+                .target
+                .is_none()
+                .then_some(("No enemy detected within 25 m", now + 1400));
+        }
+    }
     let direction = input.direction.try_normalize();
     if direction.is_none() {
         seat.wait_for_neutral = false;
@@ -231,8 +270,10 @@ fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
     if input.attack || input.ability {
         stop(world, seat);
         seat.wait_for_neutral = direction.is_some();
-        let result =
-            rules::with_game(world, |f| act(&mut f.game, seat.actor, input.ability)).unwrap_or("Waiting for the game");
+        let result = rules::with_game(world, |f| {
+            act(&mut f.game, seat.actor, seat.target, input.ability, input.slot)
+        })
+        .unwrap_or("Waiting for the game");
         seat.notice = Some((result, now + 1400));
     } else if let Some(direction) = direction
         && !seat.wait_for_neutral
@@ -248,29 +289,17 @@ fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
     let w = rules::rules(world);
     let actor = seat.actor;
     let talks = world.get_resource::<Talks>();
-    let name = w
-        .get(actor)
-        .map(|o| {
-            o.name
-                .text
-                .clone()
-                .or_else(|| talks?.string(o.name.strref? as u32))
-                .unwrap_or_else(|| o.tag.clone())
-        })
-        .unwrap_or_default();
-    let ability = world
-        .get_resource::<crate::world::level::Install>()
-        .and_then(|install| {
-            let data = crate::scripting::install_data::InstallData::new(&install.0, talks);
-            let (_, id) = quick_ability(w, &data, actor)?;
-            let label = abi_base::name_str_ref(&data, id);
-            Some(
-                talks
-                    .and_then(|t| t.string(label as u32))
-                    .unwrap_or_else(|| format!("Ability {id}")),
-            )
-        })
-        .unwrap_or_default();
+    let name = |id| {
+        w.get(id)
+            .map(|o| {
+                o.name
+                    .text
+                    .clone()
+                    .or_else(|| talks?.string(o.name.strref? as u32))
+                    .unwrap_or_else(|| o.tag.clone())
+            })
+            .unwrap_or_default()
+    };
     let status = if paused {
         "Waiting for the host to resume"
     } else {
@@ -280,11 +309,11 @@ fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
     };
     GuestView {
         actor: Some(actor),
-        name,
+        name: name(actor),
+        target: seat.target.map(name),
         hp: w.property(actor, HEALTH, PropertyValue::Current),
         max_hp: w.property(actor, HEALTH, PropertyValue::Total),
         position: w.place(actor).map_or(Vec3::ZERO, |p| to_bevy(p.position.glam())),
-        ability,
         status,
         paused,
     }
@@ -299,6 +328,15 @@ fn release(world: &mut World, mut seat: Seat, cancel_walk: bool) {
     }
 }
 
+pub(super) fn loading(world: &World) -> bool {
+    !rules::has_rules(world)
+        || world.contains_resource::<ActiveLoad>()
+        || world.get_resource::<LoadTracker>().is_some_and(LoadTracker::is_pending)
+        || world.get_resource::<LoadScreen>().is_some_and(LoadScreen::shown)
+        || rules::rules(world).game_mode_controller().has_loading_request()
+        || rules::rules(world).game_mode_controller().mode() == GameMode::Loading
+}
+
 /// Runs after host input and before the world pass, including during loads and disconnects.
 pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
     let mut previous = world.remove_resource::<Seat>();
@@ -308,12 +346,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         ..Default::default()
     };
     let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
-    let loading = !rules::has_rules(world)
-        || world.contains_resource::<ActiveLoad>()
-        || world.get_resource::<LoadTracker>().is_some_and(LoadTracker::is_pending)
-        || world.get_resource::<LoadScreen>().is_some_and(LoadScreen::shown)
-        || rules::rules(world).game_mode_controller().has_loading_request()
-        || rules::rules(world).game_mode_controller().mode() == GameMode::Loading;
+    let loading = loading(world);
     if loading || input.is_none() || previous.as_ref().is_some_and(|s| s.generation != generation) {
         if let Some(seat) = previous.take() {
             let cancel = !loading && seat.generation == generation;
@@ -337,7 +370,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         || world.get_resource::<Dialogue>().is_some_and(Dialogue::is_playing)
         || world.get_resource::<Cutscenes>().is_some_and(|c| c.playing.is_some());
     let area = selection::get_controlled_creature_area(w);
-    let old = previous.as_ref().map(|s| s.actor);
+    let old = previous.as_ref().map(|s| s.actor).or(input.preferred);
     let next = area.and_then(|a| {
         let id = choose(w, a, old, input.cycle && !paused)?;
         Some((id, w.entity_of(id)?, a))
@@ -370,6 +403,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
             entity,
             area,
             generation,
+            target: None,
             walk: None,
             wait_for_neutral: false,
             notice: None,
@@ -377,6 +411,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
     };
     if paused {
         stop(world, &mut seat);
+        seat.target = None;
         seat.notice = None;
     } else if !changed {
         update(world, &mut seat, input);
@@ -435,6 +470,20 @@ mod tests {
         assert!(guest_focus(&w).is_none());
         assert_eq!(w.party_state().selection.ids(), &[b, a]);
         assert_eq!(membership::members(&w), [hero, a, b]);
+    }
+
+    #[test]
+    fn restore_a_companion_after_refresh_only_if_still_available() {
+        let (mut w, hero, first, second) = party();
+        let resume = GuestInput {
+            preferred: Some(second),
+            ..Default::default()
+        };
+        assert_eq!(drive(w.ecs_mut(), Some(resume)).actor, Some(second));
+        drive(w.ecs_mut(), None);
+        w.store_property(second, HEALTH, PropertyValue::Current, 0.0);
+        assert_eq!(drive(w.ecs_mut(), Some(resume)).actor, Some(first));
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
     }
 
     #[test]
@@ -507,6 +556,28 @@ mod tests {
     }
 
     #[test]
+    fn target_lock_expires_on_pause_or_companion_change() {
+        let (mut w, _, a, b) = party();
+        let area = w.place(a).unwrap().area;
+        let enemy = w.add(ObjectType::Creature, "enemy", "", area, Position::ZERO);
+        assert_eq!(tick(&mut w).actor, Some(a));
+        w.ecs_mut().resource_mut::<Seat>().target = Some(enemy);
+        w.set_paused(true, true);
+        assert!(tick(&mut w).target.is_none());
+        w.set_paused(false, true);
+        w.ecs_mut().resource_mut::<Seat>().target = Some(enemy);
+        let changed = drive(
+            w.ecs_mut(),
+            Some(GuestInput {
+                cycle: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(changed.actor, Some(b));
+        assert!(changed.target.is_none());
+    }
+
+    #[test]
     fn attack_targets_only_a_living_perceived_enemy_in_reach_and_leaves_host_orders_alone() {
         let (mut w, hero, actor, friend) = party();
         let area = w.place(actor).unwrap().area;
@@ -519,11 +590,15 @@ mod tests {
         w.set_group_hostility(0, 1, 1);
         assert_eq!(nearest_enemy(&w, actor), None);
         let seen = [friend, outside, far, near];
-        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), Some(near));
+        let cycle = |w: &Rules, old| cycle_hostile(w, actor, seen.into_iter(), old);
+        assert_eq!(cycle(&w, None), Some(near));
+        assert_eq!(cycle(&w, Some(near)), Some(far));
+        assert_eq!(cycle(&w, Some(far)), Some(near));
+        assert_eq!(refresh_target(&w, actor, Some(far), false), None);
         w.store_property(near, HEALTH, PropertyValue::Current, 0.0);
-        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), Some(far));
+        assert_eq!(cycle(&w, Some(near)), Some(far));
         w.creature_mut(far).unwrap().concealment.stealth_mode = 1;
-        assert_eq!(closest_hostile(&w, actor, seen.into_iter()), None);
+        assert_eq!(cycle(&w, Some(far)), None);
         w.creature_mut(far).unwrap().concealment.stealth_mode = 0;
         tick(&mut w);
         rules::with_tables(w.ecs_mut(), |game| GuestControlled::attack(game, actor, far));

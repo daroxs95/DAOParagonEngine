@@ -272,6 +272,11 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
         }
         return;
     }
+    // A native guest draws the last authoritative frame. Leave the regular loading path above intact.
+    #[cfg(feature = "coop")]
+    if crate::coop::replica::present(world) {
+        return;
+    }
     let mut run = begin(world);
     if crate::settings::Settings::in_world(world).diagnostics.slice_profile {
         world.resource_mut::<SliceState>().set_profiling(true);

@@ -1,134 +1,488 @@
-//! Optional single-simulation co-op. The guest has an independent view and a tightly
-//! limited set of orders. Never forward the developer console or remoting API.
-
+//! Two running copies of Paragon. Player 1 owns the simulation and campaign. Player 2
+//! renders a local world and submits only the controls of an eligible party member.
+pub(crate) mod controls;
 pub(crate) mod party;
-mod view;
+pub(crate) mod replica;
+mod status;
 
-use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
-use paragon_coop::{Host, State as GuestState, Status};
-use std::sync::mpsc::sync_channel;
+use crate::{
+    frame::{InputDispatchSet, WorldPassSet},
+    save::{capture::save_slots, savegame},
+    scripting::rules,
+    settings::{Settings, unicode},
+    world::level::ShownArea,
+};
+use bevy::{prelude::*, window::PrimaryWindow};
+use paragon_coop::{Client, GuestUpdate, Host, Input, Invite, SAVE_NAME, Snapshot};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const UPDATE_STEP: Duration = Duration::from_millis(33);
+pub(crate) enum Mode {
+    Solo,
+    Host(Host),
+    Guest(Client, u32),
+}
+
+fn scratch(settings: &Settings) -> Result<PathBuf, String> {
+    let path = std::env::var_os("PARAGON_COOP_SCRATCH")
+        .map(PathBuf::from)
+        .ok_or("Missing guest test profile")?;
+    if path.parent() != Some(std::env::temp_dir().as_path())
+        || !path
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("Paragon-native-"))
+        || !path.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        || settings.saves_dir.as_ref() != Some(&path)
+        || paragon_assets::profile_folder().as_ref() != Some(&path)
+    {
+        return Err("The native guest needs a separate temporary profile".to_string());
+    }
+    Ok(path)
+}
+
+fn receive_save(settings: &Settings, data: &[u8], slot: u32) -> Result<(String, PathBuf), String> {
+    let root = scratch(settings)?;
+    let dir = root.join("Characters/Companion/Saves").join(format!("Slot_{slot}"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Only destinations chosen by this instance. Never replace a file or load a co-save from the peer.
+    let path = dir.join("savegame.das");
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    file.write_all(data)
+        .and_then(|_| file.flush())
+        .map_err(|e| e.to_string())?;
+    Ok((format!("Companion/Slot_{slot}"), path))
+}
+
+/// Called before the engine builds its resource index or opens PARAGON_LOAD.
+pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
+    let host = std::env::var("PARAGON_COOP_HOST").ok();
+    let join = std::env::var("PARAGON_COOP_JOIN").ok();
+    if host.is_none() && join.is_none() {
+        return Ok(Mode::Solo);
+    }
+    if !settings.no_mods {
+        return Err("Use the native co-op launchers with mods disabled".into());
+    }
+    let slot = unicode(settings.startup.load.as_deref()).ok_or("Choose a save with the co-op launcher")?;
+    match (host, join) {
+        (Some(code), None) => {
+            let invite = Invite::parse(&code).map_err(|e| e.to_string())?;
+            let file = savegame::save_path(slot).ok_or("The selected campaign save is missing")?;
+            let save = std::fs::read(file).map_err(|e| e.to_string())?;
+            Ok(Mode::Host(
+                Host::start(invite, save).map_err(|e| format!("Cannot host game: {e}"))?,
+            ))
+        }
+        (None, Some(code)) if slot == SAVE_NAME => {
+            scratch(settings)?;
+            let invite = Invite::parse(&code).map_err(|e| e.to_string())?;
+            let ip = std::env::var("PARAGON_COOP_INTERFACE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or("Missing co-op interface")?;
+            let (client, epoch, save) =
+                Client::connect(&invite, ip).map_err(|e| format!("Could not join Player 1: {e}"))?;
+            receive_save(settings, &save, 1)?;
+            Ok(Mode::Guest(client, epoch))
+        }
+        _ => Err("Use a single native co-op role".into()),
+    }
+}
 
 #[derive(Resource)]
-struct Session {
+struct Hosting {
     host: Host,
-    connected: Option<u64>,
-    actor: Option<u32>,
-    original_title: Option<String>,
+    preferred: Option<u32>,
+    connection: Option<u64>,
+    last: Option<Instant>,
+    area: Option<u32>,
+    generation: Option<u32>,
+    initial: bool,
+    held: bool,
+    trace: Trace,
 }
 
-pub(crate) fn install(app: &mut App) -> Result<(), String> {
-    let Some(token) = std::env::var_os("PARAGON_COOP_TOKEN") else {
-        return Ok(());
-    };
-    let token = token.into_string().map_err(|_| "Invalid co-op invite".to_owned())?;
-    let host = Host::start(token, include_str!("guest.html")).map_err(|e| format!("Cannot start co-op: {e}"))?;
-    let (tx, rx) = sync_channel::<view::Frame>(1);
-    let encoder = host.bridge();
-    std::thread::Builder::new()
-        .name("companion-video".into())
-        .spawn(move || {
-            while let Ok(frame) = rx.recv() {
-                if let Err(e) = encoder.encode(frame.session, frame.width, frame.height, &frame.rgb) {
-                    warn!("Guest frame dropped: {e}");
-                }
-            }
-        })
-        .map_err(|e| format!("Cannot start co-op video: {e}"))?;
-    view::install(app, tx);
-    app.insert_resource(Session {
-        host,
-        connected: None,
-        actor: None,
-        original_title: None,
-    });
-    app.add_systems(
-        Update,
-        drive
-            .after(crate::frame::InputDispatchSet)
-            .before(crate::frame::WorldPassSet),
-    );
-    Ok(())
+#[derive(Resource)]
+struct Joining {
+    client: Client,
+    orbit: Option<(f32, f32, f32)>,
+    epoch: u32,
+    pending: Option<(u32, Vec<u8>)>,
+    trace: Trace,
 }
 
-fn title(world: &mut World, original: &mut Option<String>, label: Option<&str>) {
+pub(crate) fn install(app: &mut App, mode: Mode) {
+    match mode {
+        Mode::Solo => (),
+        Mode::Host(host) => {
+            app.insert_resource(Hosting {
+                host,
+                preferred: None,
+                connection: None,
+                last: None,
+                area: None,
+                generation: None,
+                initial: true,
+                held: false,
+                trace: Trace::new(),
+            });
+            app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
+        }
+        Mode::Guest(client, epoch) => {
+            controls::install(app);
+            app.insert_resource(Joining {
+                client,
+                orbit: None,
+                epoch,
+                pending: None,
+                trace: Trace::new(),
+            });
+            app.add_systems(Update, guest_frame.before(InputDispatchSet));
+        }
+    }
+}
+
+fn caption(world: &mut World, role: &str, message: &str) {
     let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
     if let Ok(mut window) = windows.single_mut(world) {
-        let base = original.get_or_insert_with(|| window.title.clone());
-        window.title = label.map_or_else(|| base.clone(), |name| format!("{base}  |  P2 · {name}"));
+        let t = format!("Dragon Age  |  {role}  |  {message}");
+        if window.title != t {
+            window.title = t;
+        }
     }
 }
 
-fn drive(world: &mut World) {
-    let Some(session) = world.get_resource::<Session>() else {
+fn in_play(world: &World) -> bool {
+    !party::loading(world) && rules::rules(world).game_mode_controller().mode().is_explore_or_combat()
+}
+
+fn checkpoint(world: &World) -> Result<Vec<u8>, String> {
+    let (mut save, _) = save_slots::capture_game(world)?;
+    let w = rules::rules(world);
+    crate::save::savewrite::quirks(&mut save, &|id| w.activity(id).is_some_and(|a| a.deactivating));
+    let bytes = world
+        .get_resource::<savegame::LoadedGame>()
+        .and_then(|g| g.raw.as_ref())
+        .ok_or("Missing campaign base")?;
+    Ok(save.write_original(&bytes.bytes)?.bytes)
+}
+
+fn end_host(world: &mut World, session: &Hosting, message: &str) {
+    status::show(world, "");
+    if session.held && rules::has_rules(world) {
+        rules::rules_mut(world).set_paused(false, false);
+    }
+    party::drive(world, None);
+    caption(world, "Solo", message);
+    eprintln!("Co-op ended. {message}");
+}
+
+fn host_frame(world: &mut World) {
+    let Some(mut session) = world.remove_resource::<Hosting>() else {
         return;
     };
-    let stop = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| {
-        keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
-            && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
-            && keys.just_pressed(KeyCode::F12)
-    });
-    let bridge = session.host.bridge();
-    let controls = if stop { None } else { bridge.input() };
-    let now = controls.map(|(id, _)| id);
-    if session.connected != now || stop {
-        // A fast reconnect can completely fit between two frames. Release the previous seat first.
-        party::drive(world, None);
-        *world.resource_mut::<view::GuestView>() = default();
-        let mut session = world.remove_resource::<Session>().unwrap();
-        session.actor = None;
-        session.connected = now;
-        title(world, &mut session.original_title, now.map(|_| "Connected"));
-        if stop {
-            info!("Co-op closed by host");
+    let shortcut = |key| {
+        world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| {
+            keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+                && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+                && keys.just_pressed(key)
+        })
+    };
+    let refresh = shortcut(KeyCode::F11) || session.trace.refresh_due();
+    if shortcut(KeyCode::F12) {
+        end_host(world, &session, "Closed by host");
+        return;
+    }
+    if in_play(world) {
+        let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
+        // An unrelated user-selected save must never silently become part of this session.
+        if session
+            .generation
+            .replace(generation)
+            .is_some_and(|last| last != generation)
+        {
+            end_host(world, &session, "Save changed. Start a fresh session.");
             return;
         }
-        world.insert_resource(session);
+        if let Some(area) = world.get_resource::<ShownArea>().and_then(|a| a.0)
+            && (session.area.replace(area).is_some_and(|last| last != area)
+                || (refresh && session.connection.is_some() && !session.initial))
+        {
+            party::drive(world, None);
+            match checkpoint(world).and_then(|data| session.host.checkpoint(data).map_err(|e| e.to_string())) {
+                Ok(()) => {
+                    if session.trace.enabled {
+                        eprintln!("NATIVE checkpoint published");
+                    }
+                    session.initial = true;
+                    session.last = None;
+                }
+                Err(e) => {
+                    eprintln!("Cannot share new area: {e}");
+                    end_host(world, &session, "Could not sync the new area");
+                    return;
+                }
+            }
+        }
     }
-    let Some((id, input)) = controls else { return };
+    let packet = session.host.input();
+    let current = packet.map(|(id, _)| id);
+    if session.connection != current {
+        party::drive(world, None);
+        session.connection = current;
+        session.last = None;
+    }
+    // Hold the initial scene until both games have loaded. Respect a pre-existing user pause.
+    if session.initial && in_play(world) {
+        if current.is_some() {
+            if session.held {
+                rules::rules_mut(world).set_paused(false, false);
+                session.held = false;
+            }
+            session.initial = false;
+        } else if !session.held && !rules::rules(world).paused() {
+            session.held = rules::rules_mut(world).set_paused(true, false);
+        }
+    }
+    let Some((_, input)) = packet else {
+        let text = if session.host.connected() {
+            "Player 2 is loading"
+        } else if session.initial {
+            "Waiting for Player 2  |  Ctrl+Shift+F12 for solo"
+        } else {
+            "Player 2 disconnected"
+        };
+        caption(world, "Player 1", text);
+        status::show(world, text);
+        world.insert_resource(session);
+        return;
+    };
     let guest = party::drive(
         world,
         Some(party::GuestInput {
+            preferred: session.preferred,
             direction: Vec2::from_array(input.direction()),
             cycle: input.next,
+            cycle_enemy: input.cycle_enemy,
             attack: input.attack,
             ability: input.ability,
+            slot: input.slot,
         }),
     );
-    if world.resource::<Session>().actor != guest.actor {
-        world.resource_scope(|world, mut session: Mut<Session>| {
-            session.actor = guest.actor;
-            title(
-                world,
-                &mut session.original_title,
-                Some(if guest.actor.is_some() { &guest.name } else { "Waiting" }),
-            );
-        });
-    }
-    let camera = &mut *world.resource_mut::<view::GuestView>();
-    camera.session = id;
-    camera.focus = guest.actor.map(|_| crate::coords::to_game(guest.position).to_array());
-    camera.yaw = input.yaw;
-    camera.distance = input.zoom;
-    let health = if guest.max_hp > 0.0 {
-        (100.0 * guest.hp / guest.max_hp).round().clamp(0.0, 100.0) as u8
-    } else {
-        0
-    };
-    bridge.status(
-        id,
-        Status {
-            state: if guest.actor.is_none() {
-                GuestState::Waiting
-            } else if guest.paused {
-                GuestState::Paused
+    session.preferred = guest.actor.or(session.preferred);
+    if session.last.is_none_or(|t| t.elapsed() >= UPDATE_STEP) {
+        session.last = Some(Instant::now());
+        // A transition can open straight into a cutscene. Keep the guest on its previous
+        // scene until generation and area have been checked in exploration or combat.
+        let mut state = if in_play(world) {
+            replica::capture(world, guest.actor, guest.paused).unwrap_or_default()
+        } else {
+            Snapshot::default()
+        };
+        state.message = status::message(world, &guest);
+        let label = if guest.actor.is_some() {
+            format!("Player 2  ·  {}   {:.0}/{:.0} HP", guest.name, guest.hp, guest.max_hp)
+        } else {
+            state.message.clone()
+        };
+        caption(world, "Player 1", &label);
+        status::show(
+            world,
+            if guest.actor.is_none() && in_play(world) && !rules::rules(world).paused() {
+                "Select just your hero to free a companion for Player 2"
             } else {
-                GuestState::Playing
+                ""
             },
-            name: guest.name,
-            health,
-            message: guest.status.to_owned(),
-            ability: guest.ability,
-        },
-    );
+        );
+        if let Err(e) = session.host.publish(&state) {
+            eprintln!("Cannot sync party: {e}");
+            end_host(world, &session, "Invalid party state");
+            return;
+        }
+        session
+            .trace
+            .record(world, "host", &state, guest.actor, Some(guest.position), input);
+    }
+    world.insert_resource(session);
+}
+
+fn load_next(world: &mut World, data: &[u8], epoch: u32) -> Result<(), String> {
+    let (name, path) = receive_save(world.resource::<Settings>(), data, epoch)?;
+    let loaded = savegame::open_in(world, &name)?;
+    // The parser owns the bytes. Do not retain a growing collection of area saves.
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    replica::reset(world);
+    savegame::loading::load_opened(world, loaded)?;
+    Ok(())
+}
+
+fn guest_frame(world: &mut World) {
+    let Some(mut guest) = world.remove_resource::<Joining>() else {
+        return;
+    };
+    let update = guest.client.poll();
+    if matches!(update, GuestUpdate::Offline) {
+        eprintln!("Native guest disconnected. Close this window and paste the current invite to rejoin.");
+        replica::suspend(world);
+        world.write_message(AppExit::Success);
+        return;
+    }
+    let mut input = None;
+    let mut label = String::from("Loading host's area...");
+    let mut sampled = false;
+    match update {
+        GuestUpdate::Checkpoint(epoch, bytes) => {
+            if guest.orbit.is_none() {
+                guest.orbit = world
+                    .get_resource::<crate::camera::GameCamera>()
+                    .filter(|c| c.is_placed())
+                    .map(|c| (c.yaw(), c.rig.measured_pitch(), c.controller.setting()));
+            }
+            guest.pending = Some((epoch, bytes));
+        }
+        GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
+            let actor = match replica::apply(world, &state) {
+                Ok(actor) => actor,
+                Err(message) => {
+                    // A client with a mismatched save cannot acknowledge this scene or keep the seat.
+                    eprintln!("Cannot join this session. {message}");
+                    guest.client.submit(guest.epoch, None);
+                    world.write_message(AppExit::error());
+                    return;
+                }
+            };
+            let playable = actor.is_some() && !state.paused;
+            if actor.is_some()
+                && let Some((yaw, pitch, zoom)) = guest.orbit.take()
+                && let Some(mut camera) = world.get_resource_mut::<crate::camera::GameCamera>()
+            {
+                camera.set_view(Some(yaw), Some(pitch), Some(zoom));
+            }
+            let keys = controls::sample(world, playable);
+            sampled = true;
+            // A neutral packet is also the acknowledgement that this save finished loading.
+            input = Some(if playable { keys } else { Input::default() });
+            label = if !state.message.is_empty() {
+                state.message.clone()
+            } else if playable {
+                "WASD move  ·  Q/E rotate  ·  Tab switch  ·  T target  ·  Space attack  ·  R ability".into()
+            } else {
+                "Waiting for host or an available companion".into()
+            };
+            status::show(
+                world,
+                if playable && state.message.is_empty() {
+                    ""
+                } else {
+                    &label
+                },
+            );
+            guest.trace.record(world, "guest", &state, actor, None, keys);
+        }
+        _ => {
+            replica::suspend(world);
+        }
+    }
+    if !sampled {
+        controls::sample(world, false);
+        status::show(world, &label);
+    }
+    if guest.pending.is_some()
+        && in_play(world)
+        && let Some((epoch, save)) = guest.pending.take()
+    {
+        if let Err(e) = load_next(world, &save, epoch) {
+            eprintln!("Unable to load new area: {e}");
+            world.write_message(AppExit::error());
+            return;
+        }
+        guest.epoch = epoch;
+        if guest.trace.enabled {
+            eprintln!("NATIVE checkpoint received {epoch}");
+        }
+        input = None;
+    }
+    guest.client.submit(guest.epoch, input);
+    caption(world, "Player 2", &label);
+    world.insert_resource(guest);
+}
+
+// Useful for the screenshot-and-exit test of two windowed processes. No invitation or save data in logs.
+struct Trace {
+    enabled: bool,
+    refresh: Option<Instant>,
+    last: Option<Instant>,
+    previous: Option<u32>,
+    notice: String,
+}
+impl Trace {
+    fn new() -> Self {
+        Self {
+            refresh: None,
+            enabled: std::env::var_os("PARAGON_SCREENSHOT").is_some()
+                && std::env::var_os("PARAGON_COOP_TEST_INPUT").is_some(),
+            last: None,
+            previous: None,
+            notice: String::new(),
+        }
+    }
+    fn refresh_due(&mut self) -> bool {
+        if self.refresh.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) {
+            self.refresh = None;
+            return true;
+        }
+        false
+    }
+    fn record(
+        &mut self,
+        world: &World,
+        role: &str,
+        state: &Snapshot,
+        actor: Option<u32>,
+        feet: Option<Vec3>,
+        keys: Input,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if role == "host" && self.last.is_none() && std::env::var_os("PARAGON_COOP_TEST_REFRESH").is_some() {
+            self.refresh = Some(Instant::now());
+        }
+        if self.previous == actor
+            && self.notice == state.message
+            && self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+            && !keys.attack
+            && !keys.next
+            && !keys.ability
+        {
+            return;
+        }
+        self.last = Some(Instant::now());
+        self.previous = actor;
+        self.notice.clone_from(&state.message);
+        let heading = world
+            .get_resource::<crate::camera::GameCamera>()
+            .map_or(0., |c| c.heading());
+        let w = rules::rules(world);
+        let position = feet
+            .map(crate::coords::to_game)
+            .map(|p| p.to_array())
+            .or_else(|| actor.and_then(|id| w.place(id)).map(|p| p.position.to_array()));
+        eprintln!(
+            "NATIVE {role} tick={} units={} actor={actor:?} pos={position:?} camera={heading:.2} paused={} motion={:.1} next={} attack={} skill={} {}",
+            state.world_ms,
+            state.units.len(),
+            state.paused,
+            keys.y,
+            keys.next,
+            keys.attack,
+            keys.ability,
+            state.message
+        );
+    }
 }

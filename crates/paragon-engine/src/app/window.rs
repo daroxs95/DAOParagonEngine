@@ -156,6 +156,13 @@ fn position_primary_window(
         return;
     };
     let origin = paragon_core::app::platform::make_window_position(desktop, outer);
+    #[cfg(feature = "coop")]
+    let origin = if std::env::var_os("PARAGON_COOP_PAIR").is_some() {
+        let right = std::env::var_os("PARAGON_COOP_JOIN").is_some();
+        [if right { (desktop[0] - outer[0]).max(0) } else { 0 }, origin[1]]
+    } else {
+        origin
+    };
     window.position = bevy::window::WindowPosition::At(IVec2::from_array(origin));
     commands.remove_resource::<PendingWindowCenter>();
 }

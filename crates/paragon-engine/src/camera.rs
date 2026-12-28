@@ -71,7 +71,7 @@ impl GameCamera {
 
     /// The remote control's setting of the view: a yaw and a pitch (radians) and the zoom (-1 tactical to 1 close),
     /// taken at once: the rig's records are cleared, so the next explore frame starts the orbit from these.
-    #[cfg(feature = "remote")]
+    #[cfg(any(feature = "remote", feature = "coop"))]
     pub fn set_view(&mut self, yaw: Option<f32>, pitch: Option<f32>, zoom: Option<f32>) {
         self.on = true;
         if let Some(zoom) = zoom {

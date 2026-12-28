@@ -1,16 +1,72 @@
-//! A single guest can send only companion controls. The game loop never waits for a network round trip.
+//! Native co-op. Both PCs run the game. The only upstream messages are companion controls.
+//! A host shares one selected game with the invited player, then sends bounded state updates.
 
-mod server;
+pub mod launch;
+mod snapshot;
+mod transport;
 
-use axum::body::Bytes;
+pub use snapshot::{Snapshot, Unit};
+pub use transport::{Client, GuestUpdate, Host};
+
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-pub use server::{Host, PORT};
+pub const PORT: u16 = 39772;
+pub const SAVE_NAME: &str = "Companion/Slot_1";
+pub const SAVE_PATH: &str = "Characters/Companion/Saves/Slot_1/savegame.das";
 
-/// No entity IDs, file paths, commands or scripts are accepted from the guest.
-#[derive(Debug, Copy, Clone, Deserialize)]
+pub fn private_address(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip == Ipv4Addr::LOCALHOST || a == 100 && (64..128).contains(&b)
+}
+
+/// The IP must additionally match the machine's active Tailscale interface or a known
+/// peer in the launchers. Never treat arbitrary user input as a URL, filename or command.
+#[derive(Clone)]
+pub struct Invite {
+    pub ip: Ipv4Addr,
+    key: String,
+}
+
+impl Invite {
+    pub fn new(ip: Ipv4Addr) -> io::Result<Self> {
+        if !private_address(ip) {
+            return Err(io::Error::other("Expected a loopback or Tailscale IPv4 address"));
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot generate invite"))?;
+        let key = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self { ip, key })
+    }
+
+    pub fn code(&self) -> String {
+        format!("DAO2:{}:{}", self.ip, self.key)
+    }
+
+    pub fn parse(text: &str) -> io::Result<Self> {
+        let invalid = || io::Error::other("Paste the complete native invite beginning with DAO2:");
+        let (addr, key) = text
+            .trim()
+            .strip_prefix("DAO2:")
+            .and_then(|v| v.split_once(':'))
+            .ok_or_else(invalid)?;
+        let ip = addr.parse().map_err(|_| invalid())?;
+        if !private_address(ip)
+            || key.len() != 64
+            || !key.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            ip,
+            key: key.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Copy, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub seq: u32,
@@ -20,32 +76,39 @@ pub struct Input {
     pub zoom: f32,
     pub attack: bool,
     pub next: bool,
+    pub cycle_enemy: bool,
     pub ability: bool,
+    pub slot: Option<u8>,
 }
 
 impl Default for Input {
     fn default() -> Self {
         Self {
             seq: 0,
-            x: 0.0,
-            y: 0.0,
-            yaw: 0.0,
-            zoom: 7.0,
+            x: 0.,
+            y: 0.,
+            yaw: 0.,
+            zoom: 7.,
             attack: false,
             next: false,
+            cycle_enemy: false,
             ability: false,
+            slot: None,
         }
     }
 }
 
 impl Input {
     fn valid(self) -> bool {
-        self.x.abs() <= 1.0 && self.y.abs() <= 1.0 && self.yaw.abs() <= 1000.0 && (3.0..=14.0).contains(&self.zoom)
+        self.x.abs() <= 1.
+            && self.y.abs() <= 1.
+            && self.yaw.abs() <= 1000.
+            && (3.0..=14.0).contains(&self.zoom)
+            && self.slot.is_none_or(|s| self.ability && (1..=10).contains(&s))
     }
-
-    /// Camera-relative stick to the game's right-handed horizontal XY plane.
+    /// Rotate the local stick to the game's right-handed horizontal XY plane.
     pub fn direction(self) -> [f32; 2] {
-        let length = self.x.hypot(self.y).max(1.0);
+        let length = self.x.hypot(self.y).max(1.);
         let (sin, cos) = self.yaw.sin_cos();
         [
             (cos * self.y + sin * self.x) / length,
@@ -54,159 +117,44 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum State {
-    #[default]
-    Waiting,
-    Playing,
-    Paused,
-}
-
-#[derive(Clone, Default, Serialize)]
-pub struct Status {
-    pub state: State,
-    pub name: String,
-    pub health: u8,
-    pub ability: String,
-    pub message: String,
-}
-
-struct Guest {
-    id: u64,
-    last_input: Instant,
-    input: Input,
-    taps: [Option<Instant>; 3],
-    status: Status,
-    jpeg: Option<Bytes>,
-}
-
-impl Guest {
-    fn accept(&mut self, input: Input, now: Instant) -> bool {
-        if !input.valid() || input.seq <= self.input.seq {
-            return false;
-        }
-        // A heartbeat refreshes only the axes. Never replay a tap across a long game stall.
-        if self.status.state == State::Playing {
-            for (at, pressed) in self.taps.iter_mut().zip([input.next, input.attack, input.ability]) {
-                if pressed {
-                    *at = Some(now);
-                }
-            }
-        }
-        self.last_input = now;
-        self.input = input;
-        true
-    }
-
-    fn poll(&mut self, now: Instant) -> Input {
-        let mut input = self.input;
-        [input.next, input.attack, input.ability] =
-            std::mem::take(&mut self.taps).map(|at| at.is_some_and(|t| now.duration_since(t) < STALE));
-        if self.status.state != State::Playing || now.duration_since(self.last_input) >= STALE {
-            input = Input {
-                seq: input.seq,
-                yaw: input.yaw,
-                zoom: input.zoom,
-                ..Input::default()
-            };
-        }
-        input
-    }
-}
-
 const STALE: Duration = Duration::from_millis(450);
 
+/// Taps survive a render tick between two network ticks, but not a load, a disconnect or a stall.
 #[derive(Default)]
-struct Slot {
-    generation: u64,
-    active: Option<Guest>,
+struct Controls {
+    axes: Option<(Input, Instant)>,
+    next: Option<Instant>,
+    cycle_enemy: Option<Instant>,
+    attack: Option<Instant>,
+    ability: Option<(Instant, Option<u8>)>,
 }
 
-/// Shared by the simulation and the encoder. A single replaceable frame bounds memory on slow links.
-#[derive(Clone, Default)]
-pub struct Bridge(Arc<Mutex<Slot>>);
-
-impl Bridge {
-    fn claim(&self) -> Option<Lease> {
-        let mut slot = self.0.lock().ok()?;
-        if slot.active.is_some() {
-            return None;
+impl Controls {
+    fn accept(&mut self, input: Input, now: Instant) {
+        self.axes = Some((input, now));
+        if input.next {
+            self.next = Some(now);
         }
-        slot.generation = slot.generation.checked_add(1)?;
-        let id = slot.generation;
-        slot.active = Some(Guest {
-            id,
-            last_input: Instant::now(),
-            input: Input::default(),
-            taps: [None; 3],
-            status: Status::default(),
-            jpeg: None,
-        });
-        Some(Lease {
-            id,
-            bridge: self.clone(),
-        })
-    }
-
-    fn current<T>(&self, id: u64, f: impl FnOnce(&mut Guest) -> T) -> Option<T> {
-        let mut slot = self.0.lock().ok()?;
-        slot.active.as_mut().filter(|g| g.id == id).map(f)
-    }
-
-    pub fn input(&self) -> Option<(u64, Input)> {
-        let mut slot = self.0.lock().ok()?;
-        let guest = slot.active.as_mut()?;
-        Some((guest.id, guest.poll(Instant::now())))
-    }
-
-    pub fn status(&self, id: u64, status: Status) {
-        self.current(id, |g| {
-            if status.state != State::Playing {
-                g.taps = [None; 3];
-            }
-            if status.state == State::Waiting {
-                g.jpeg = None;
-            }
-            g.status = status;
-        });
-    }
-
-    /// Call on the encoding worker, never the main/render thread.
-    pub fn encode(&self, id: u64, width: u32, height: u32, rgb: &[u8]) -> image::ImageResult<()> {
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72).encode(
-            rgb,
-            width,
-            height,
-            image::ExtendedColorType::Rgb8,
-        )?;
-        self.frame(id, jpeg);
-        Ok(())
-    }
-
-    fn frame(&self, id: u64, jpeg: Vec<u8>) {
-        self.current(id, |g| {
-            if g.status.state != State::Waiting {
-                g.jpeg = Some(jpeg.into());
-            }
-        });
-    }
-}
-
-/// Releasing the socket on disconnect, failure, timeout or runtime shutdown releases the actor.
-struct Lease {
-    id: u64,
-    bridge: Bridge,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Ok(mut slot) = self.bridge.0.lock()
-            && slot.active.as_ref().is_some_and(|g| g.id == self.id)
-        {
-            slot.active = None;
+        if input.cycle_enemy {
+            self.cycle_enemy = Some(now);
         }
+        if input.attack {
+            self.attack = Some(now);
+        }
+        if input.ability {
+            self.ability = Some((now, input.slot));
+        }
+    }
+    fn poll(&mut self, now: Instant) -> Input {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < STALE;
+        let mut input = self.axes.filter(|(_, t)| fresh(*t)).map(|(i, _)| i).unwrap_or_default();
+        input.next = self.next.take().is_some_and(fresh);
+        input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
+        input.attack = self.attack.take().is_some_and(fresh);
+        let ability = self.ability.take().filter(|(at, _)| fresh(*at));
+        input.ability = ability.is_some();
+        input.slot = ability.and_then(|(_, slot)| slot);
+        input
     }
 }
 

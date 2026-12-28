@@ -1,83 +1,68 @@
-# Companion co-op for two PCs
+# Native companion co-op
 
-An experimental addition to DAOParagonEngine v0.2.0. The host runs one copy of the game. A friend joins through a browser and takes control of one of the living companions already in the active party. Each player gets a separate view of the same area.
+Both players run the same Windows x64 build of **paragon.exe**. Each PC renders its own 3D world, HUD and camera from a local installation of Dragon Age: Origins. Player 1 runs the campaign. Player 2 controls an existing companion. This is an experimental engine fork.
 
-## Start a session on Windows
+## Try both windows on one PC
 
-1. **Back up the host's saves.** The game shares `Documents\BioWare\Dragon Age` with Dragon Age: Origins. Test with a separate save slot. Keep the co-op build in a separate folder from the original game.
-2. **Connect both PCs to the same private Tailscale network.** Install [Tailscale](https://tailscale.com/download) on each PC, sign in with separate accounts and make sure the guest can reach the host on TCP 8443. Enable MagicDNS and [HTTPS certificates for Serve](https://tailscale.com/docs/features/tailscale-serve). You do not need a public server or router port forwarding.
-3. **Run `companion-host.exe` on the host.** Keep it next to this build's `paragon.exe`. Leave its console open. If Tailscale asks you to enable Serve, complete that setup. Wait for the private HTTPS address. Send the full link, including the part after `#`, privately to your friend. Anyone with access to that network and the link can claim the guest seat.
-4. **Load a save with companions.** Select just the hero to leave other characters available. During a solo prologue the guest must wait until someone joins the party.
-5. **On the second PC, open the link in a current desktop browser.** If the messaging app removed the fragment, paste the complete link or key in the join screen. The guest doesn't need a second engine process. The host needs an installed copy of Dragon Age: Origins and a Vulkan-capable GPU.
-6. **End the session.** The guest can click Leave. The host can press **Ctrl+Shift+F12** in game to close the listener and invalidate the invite while continuing solo. Quitting the host game also ends the session. Start the launcher again for a new invite. Never publish the invite or forward port 39771.
+1. Open the **dist** folder in the checkout, or extract the Windows ZIP into its own folder. Keep all three EXE files together.
+2. Double-click **Test two games.cmd**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
+3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. The host should see the companion move and keep its own camera. Click the Player 1 window to drive the host.
+4. Close both games using their window close buttons. Let the launcher exit normally so it can clear temporary files. This local test discards progress. It mutes the second game and only uses loopback.
 
-For a one-PC check, run `.\companion-host.exe --local` in PowerShell and open the printed loopback link on that same PC. Local mode requires no Tailscale connection. Opening `paragon.exe` directly without an invite environment variable keeps the server off.
+Use a save in a playable area with the hero selected and at least one other living, controllable party member. To try another save, open PowerShell in the folder containing the EXEs and run `.\companion-host.exe --pair 2` for the second newest. Replace 2 with any positive save index. Only the focused game receives keyboard input.
 
-## Guest controls
+## Two PCs over the internet
 
-| Control | Effect |
+Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. The launchers disable Paragon mods. No game files are included here.
+
+1. Connect the two machines to a private [Tailscale network](https://tailscale.com/download/windows) where they can see each other. Use the standard Windows installation. The guest must be able to reach TCP **39772** on the host's [Tailscale IPv4 address](https://tailscale.com/docs/concepts/tailscale-ip-addresses). Keep the port closed on the public internet. No port forwarding or web server is required.
+2. **Player 1** should back up the campaign and run **companion-host.exe**. Choose a numbered save. The host uses the real profile and can save progress. Leave the console open and share the entire private `DAO2:` invitation only with Player 2.
+3. **Player 2** runs **companion-join.exe**, pastes the code and presses Enter. The game opens and loads the host's save in a temporary profile. The host briefly holds the game while Player 2 loads. If the save was already paused, Player 1 can resume it.
+4. To reconnect, run the join launcher again with the current invitation. To end the session, press **Ctrl+Shift+F12** in Player 1's game or close it. Starting a new host creates a new code. Loading another save requires a new session.
+
+**Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The protocol relies on the private network for encryption. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
+
+## Controls
+
+| Player 2 | Action |
 | --- | --- |
-| W A S D | Move relative to the guest camera. Release to stop. |
-| Q / E or drag | Orbit the guest camera. |
-| Wheel or + / − | Change camera distance between 3 and 14 metres. |
-| Space | Attack the nearest detected enemy within 25 metres. |
-| 1 | Try the first eligible offensive ability on the companion's current quickbar page against that enemy. Normal costs and availability apply. |
-| Tab | Cycle through eligible active companions. |
-| Esc | Show controls and stop sending movement. |
+| W A S D | Move relative to the guest camera |
+| Right-click nearby ground | Steer toward a reachable point for up to six seconds |
+| Q / E or drag the right mouse button | Rotate the local camera |
+| Up / Down, mouse wheel or + / − | Tilt or zoom |
+| Tab | Cycle eligible companions |
+| T | Cycle the companion's detected enemies within 25 m. The selected name appears in the game. |
+| Space or right-click a hostile | Attack the selected enemy, or the nearest detected enemy if none is selected |
+| R | Request an offensive ability from the current quickbar |
+| 1 through 0 or click a quickbar slot | Request that slot's eligible offensive ability against the selected or nearest target |
 
-Release movement keys after giving a combat order, then press again to move. The guest sees their companion's name, health and available quickbar action. The host window title indicates the assigned companion when the title bar is visible.
+Target selection clears on pause, companion change or loss of the target. Right-clicking an enemy requests an attack using the same targeting rules as Space. Use T to choose a different target. A notice in the guest window explains when Player 1 is in a menu, conversation or cutscene.
 
-## Who controls what
+Player 1 uses the normal game controls. Host selection takes priority. If the host selects Player 2's companion, the guest switches to another eligible companion or waits. Select the hero alone to free the other party members. Only the host manages dialogue, inventory, saves, party changes, pauses and travel. A guest cannot create a character, select the hero or issue arbitrary commands. Guest controls currently require a mouse and keyboard.
 
-- The host keeps the hero, story decisions, conversations, inventory, menus, pause, area transitions, load and save. No new character is created.
-- The guest cannot select the hero or anything selected by the host. If the host selects the guest's character, the guest moves to another eligible companion or waits. Selecting the entire party temporarily takes back all characters.
-- The host's simulation applies movement and combat orders. Automatic following and tactics are suspended for the guest's companion. The ownership marker is temporary and leaves saved follow and tactics settings intact.
-- Dialogue, pause and loading interrupt guest control. At 450 milliseconds without fresh input, movement goes neutral. A socket disconnect releases the seat. A stalled connection is timed out after about five seconds.
+## What syncs
 
-## Limits of this first version
+The host runs AI, movement, combat and campaign scripts. On connection the guest loads the chosen save and maps host IDs onto matching local actors. While playing, the host sends positions, facing, health, stamina, combat state and animation information for the party and nearby creatures, up to 128 total. The guest sends bounded control inputs. Both directions use TCP at about 30 updates per second. Stale movement expires. Each checkpoint starts a fresh sequence of inputs.
 
-The second camera is rendered by the host as a 960 × 540 image stream capped at 20 frames per second. It sends game video only. Use separate voice chat for conversation. Latency, upload bandwidth and host GPU load affect smoothness. The host still determines which area and some rooms, effects and lighting are active, so stay near each other. The guest has simplified combat controls and cannot independently travel, loot or choose dialogue. No WAN matchmaking, extra party slots or second save file are involved.
+Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the host requests a refresh while both players are in play. This reloads the guest's view and briefly pauses the host. It keeps the guest's camera angle and returns them to their chosen companion if the companion is still eligible. Use it if doors, new creatures or local scenery differ. Live quest changes, conversations, cutscenes, spawned objects, visual effects and audio cues are incomplete. Long sessions, travel between areas and internet latency need more testing. Save into a separate slot.
 
 ## Troubleshooting
 
-- **Game folder missing.** Set `$env:PARAGON_GAME` to the host's installation directory containing `packages\core`, then launch the host from that PowerShell window.
-- **No connection.** Check Tailscale on both machines, HTTPS access to the host on port 8443 and that the console is still open. Test `--local` first. The launcher expects the standard Windows installation of Tailscale. If a separate Serve route already uses 8443, leave that route intact and resolve the conflict before hosting.
-- **No character or frozen view.** Return to exploration or combat, unpause, select only the hero and check that another living controllable party member is in the same area. Use a fresh invite if the host restarted.
-- **Items missing after loading.** Keep the same DLC and add-in settings you normally use with the save. Exit without saving if anything looks wrong.
+- **No companion available.** Select just the hero on Player 1. Leave dialogue and resume play. The guest needs an active, living, controllable party member in the same area.
+- **No saves.** Check `Documents\BioWare\Dragon Age\Characters\<character>\Saves\<slot>` for a PC .das file under 64 MiB. The host lists saves newest first.
+- **Game files missing.** Set `$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'` in PowerShell, replacing the example with your installation folder, then start the launcher in that shell.
+- **Connection failed.** Check that both Tailscale clients are connected and the host appears in the guest's peer list. Confirm private-network access to TCP 39772 and paste the full current invite. Only one guest can occupy the seat. The local test requires no network setup.
+- **The guest fails to load.** Check both builds and DLC, then start a fresh session in a quiet area. If the two-window test is slow, running twice on one PC may exceed the available graphics memory.
+- **Separate launchers on one PC.** For a manual loopback test use `.\companion-host.exe --local` and paste its code into `companion-join.exe`. This mode uses the host's actual profile. Use `--pair` for disposable saves.
 
-For example, to point this session at the game on drive E, open PowerShell in the extracted folder and run
+## Build from this checkout
 
-```powershell
-$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'
-.\companion-host.exe
-```
-
-## Check both views before continuing a campaign
-
-1. Use a spare save and have the guest turn their camera with Q or E. Check that the host's camera stays put.
-2. Walk a few steps with W and release it. Confirm the companion stops. Press Tab to switch if another companion is free.
-3. Have the host select the guest's portrait. Check that the guest switches to another companion or waits. Select the hero again.
-4. Pause and resume on the host. Confirm the guest can resume moving. Have the guest leave, then reopen the original private link and rejoin.
-5. Press Ctrl+Shift+F12 on the host. Verify that rejoining fails and solo play still works.
-
-## Build from this clone
-
-Install the upstream [Windows prerequisites](../dev/BUILD.md#windows-setup), including Visual Studio C++ Build Tools, CMake, Ninja, vcpkg, Rust and Java. From the repository root in PowerShell, run
+Follow the prerequisites in `dev/BUILD.md`. In PowerShell from the repository root run
 
 ```powershell
-.\tools\build.ps1 build --release --locked -p paragon -p paragon-coop --features paragon/coop
-.\target\release\companion-host.exe
-```
-
-The normal single-player build remains the default. The opt-in `coop` feature does not need the separate debugging feature `remote`. There is no guest API for shell commands, file access, changing saves or addressing arbitrary entities. The host listens only on 127.0.0.1. Tailscale Serve supplies the private HTTPS connection and the browser upgrades to a WebSocket. The invite is sent as the first socket message. The server allows one guest and one frame awaiting acknowledgement at a time.
-
-## Developer checks
-
-```powershell
+.\tools\build.ps1 build --release --locked --features paragon/coop -p paragon -p paragon-coop
 .\tools\build.ps1 test --locked -p paragon-coop
-.\tools\build.ps1 test --locked -p paragon-core --features coop --lib
-.\tools\build.ps1 test --locked -p paragon-engine --features coop --lib coop::
-node tools/test_coop_guest.mjs
+.\tools\build.ps1 test --locked --lib -p paragon-engine --features coop coop::
 ```
 
-For the network test, set a disposable 64-character lowercase hex `PARAGON_COOP_TOKEN` in two temporary shells. Launch `cargo run -p paragon-coop --example lobby` in one and `node tools/test_coop_loopback.mjs` in the other. The example uses a generated test pattern. Stop the example and close those shells before starting a game.
+Place the three release EXEs and `tools\Test two games.cmd` together. The game runs solo when opened directly. The co-op build does not enable the separate Bevy remote control feature.

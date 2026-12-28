@@ -32,6 +32,8 @@ pub use window::{Platform, create_main_window};
 /// order, followed by the supplied [`paragon_plugin::ParagonMod`]s. An error names what the start failed on.
 pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String> {
     let settings = Settings::from_env();
+    #[cfg(feature = "coop")]
+    let multiplayer = crate::coop::preload(&settings)?;
     let start = Start::new(&settings);
     // PARAGON_LOAD=<character>/<slot>: a saved game of the original, loaded at its area (issue #20).
     let loaded = match unicode(settings.startup.load.as_deref()) {
@@ -151,7 +153,7 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
     }
     viewer::add_screenshot_system(&mut app);
     #[cfg(feature = "coop")]
-    crate::coop::install(&mut app)?;
+    crate::coop::install(&mut app, multiplayer);
     Ok(app)
 }
 

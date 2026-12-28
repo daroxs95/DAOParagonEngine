@@ -100,7 +100,7 @@ pub(crate) fn open_with_saves_dir(name: &str, saves_dir: Option<&std::path::Path
 }
 
 /// Opens `name`, honoring `Settings::saves_dir` in `world`.
-#[cfg(any(feature = "gui", feature = "remote"))]
+#[cfg(any(feature = "gui", feature = "remote", feature = "coop"))]
 pub(crate) fn open_in(world: &World, name: &str) -> Result<LoadedGame, String> {
     open_with_saves_dir(name, crate::settings::Settings::in_world(world).saves_dir.as_deref())
 }
