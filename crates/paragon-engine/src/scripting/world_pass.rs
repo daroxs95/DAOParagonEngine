@@ -279,9 +279,12 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
     if world.contains_resource::<crate::coop::controls::GuestControls>() {
         let modes = rules::rules(world).game_mode_controller();
         use paragon_core::gui::GameMode;
-        if modes.mode() == GameMode::Gui
+        if matches!(modes.mode(), GameMode::Gui | GameMode::CharGen)
             || (modes.mode().is_explore_or_combat()
-                && modes.requests().iter().any(|request| request.mode == GameMode::Gui))
+                && modes
+                    .requests()
+                    .iter()
+                    .any(|request| matches!(request.mode, GameMode::Gui | GameMode::CharGen)))
         {
             let run = begin(world);
             if let Some(switch) = run.switched() {

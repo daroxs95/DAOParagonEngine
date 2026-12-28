@@ -26,11 +26,17 @@ pub const TARGET_PARTY_HOSTILE: i32 = 0x80;
 /// hostile the hostile bit. A placeable needs the placeable bit and an area of effect (type 0xC, 0x0070D63C) the 0x10
 /// bit; anything else is taken.
 pub fn valid_target(w: &World, id: u32, target_type: i32) -> bool {
+    valid_target_for(w, id, target_type, None)
+}
+
+/// A second player's controlled creature can differ from the host's selection.
+/// Only the self check changes. Never select a different creature in the shared world.
+pub(super) fn valid_target_for(w: &World, id: u32, target_type: i32, controlled: Option<u32>) -> bool {
     let Some(o) = w.get(id) else { return false };
     let bit = |b: i32| target_type & b != 0;
     match o.kind {
         ObjectType::Creature => {
-            let controlled = crate::game::party::selection::controlled(w.party_state());
+            let controlled = controlled.unwrap_or_else(|| crate::game::party::selection::controlled(w.party_state()));
             if id == controlled {
                 bit(TARGET_SELF)
             } else if w.creature_dead(id) {
@@ -56,8 +62,19 @@ pub fn valid_target(w: &World, id: u32, target_type: i32) -> bool {
 /// (`AttackTarget` 0x0070B980: none for a dead caster) is used on if `ValidTarget` takes it, else the aim begins
 /// (0x00711DC6, 0x00711DD7).
 pub fn order_off_caster(w: &World, caster: u32, selected: Option<u32>, auto_target: bool, target_type: i32) -> Order {
+    order_off_caster_for(w, caster, selected, auto_target, target_type, None)
+}
+
+fn order_off_caster_for(
+    w: &World,
+    caster: u32,
+    selected: Option<u32>,
+    auto_target: bool,
+    target_type: i32,
+    controlled: Option<u32>,
+) -> Order {
     if let Some(selected) = selected.filter(|id| w.get(*id).is_some()) {
-        if valid_target(w, selected, target_type) {
+        if valid_target_for(w, selected, target_type, controlled) {
             Order::Use(selected)
         } else {
             Order::Begin
@@ -67,8 +84,8 @@ pub fn order_off_caster(w: &World, caster: u32, selected: Option<u32>, auto_targ
     } else if !w.get(caster).is_some_and(|o| o.kind == ObjectType::Creature) {
         Order::Nothing
     } else {
-        let target =
-            crate::gui::explore_target_marker::attack_target(w, caster).filter(|&id| valid_target(w, id, target_type));
+        let target = crate::gui::explore_target_marker::attack_target(w, caster)
+            .filter(|&id| valid_target_for(w, id, target_type, controlled));
         target.map_or(Order::Begin, Order::Use)
     }
 }
@@ -127,6 +144,31 @@ pub fn handle_message_perform_ability_message(
     force_self: bool,
     selected: Option<u32>,
 ) -> PerformAbility {
+    perform_ability(f, ability, caster, item, force_self, selected, None)
+}
+
+/// Run the same ability order for a player who controls `caster` independently
+/// of the primary selection. The caller owns this player's selected target and aim.
+pub fn handle_message_perform_ability_for_caster(
+    f: &mut Game<'_>,
+    ability: i32,
+    caster: u32,
+    item: u32,
+    force_self: bool,
+    selected: Option<u32>,
+) -> PerformAbility {
+    perform_ability(f, ability, caster, item, force_self, selected, Some(caster))
+}
+
+fn perform_ability(
+    f: &mut Game<'_>,
+    ability: i32,
+    caster: u32,
+    item: u32,
+    force_self: bool,
+    selected: Option<u32>,
+    controlled: Option<u32>,
+) -> PerformAbility {
     let data = f.tables;
     let target_type = abi_base::target_type(data, ability).unwrap_or(0);
     if target_type == 0 {
@@ -147,12 +189,13 @@ pub fn handle_message_perform_ability_message(
     let order = if on_caster(target_type, force_self, mode_on) {
         Order::Use(caster)
     } else {
-        order_off_caster(
+        order_off_caster_for(
             w,
             caster,
             selected,
             abi_base::auto_target(data, ability) != 0,
             target_type,
+            controlled,
         )
     };
     PerformAbility::Allowed { order, target_type }

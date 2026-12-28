@@ -37,6 +37,27 @@ fn body_bag(world: &World, creature: u32) -> Option<u32> {
 /// - any other kind: nothing.
 pub fn perform_action_on_target(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool) {
     let members = crate::game::party::selection::selection_filtered(f.world, f.tables, BARS_ORDERS);
+    dispatch_action(f, target, kind, secondary, &members);
+}
+
+/// Run the same primary click for a single independently controlled character.
+/// Only the engine resolves an action. No selection change or client-specified
+/// action code is accepted here.
+#[cfg(feature = "coop")]
+pub fn companion_primary_action(f: &mut Game<'_>, actor: u32, target: u32) {
+    if !crate::game::party::GuestControlled::owns(f.world, actor)
+        || crate::game::effects::queries::effects_flags(f.world, f.tables, actor) & BARS_ORDERS != 0
+        || actor == target
+    {
+        return;
+    }
+    let kind = get_primary_action_kind(f.world, f.tables, target);
+    if matches!(kind, KIND_USE | KIND_TALK | KIND_ATTACK) {
+        dispatch_action(f, target, kind, false, &[actor]);
+    }
+}
+
+fn dispatch_action(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool, members: &[u32]) {
     match kind {
         KIND_TALK => {
             if let Some(&speaker) = members.first() {
@@ -44,7 +65,7 @@ pub fn perform_action_on_target(f: &mut Game<'_>, target: u32, kind: i32, second
             }
         }
         KIND_ATTACK => {
-            for member in members {
+            for &member in members {
                 attack_order(f, member, target);
                 // The member's combat data's attack target (+0xC60's +4), written after the order (0x00712A60).
                 if let Some(m) = f.world.creature_mut(member) {

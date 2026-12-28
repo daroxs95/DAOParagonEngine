@@ -16,6 +16,10 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
         return;
     }
     let desktop = match std::env::var("PARAGON_COOP_TEST_MENU").as_deref() {
+        Ok("targeting") if matches!(mode, Mode::Guest(..)) => {
+            app.add_systems(Last, capture_aim);
+            return;
+        }
         Ok("guest" | "pointer") if matches!(mode, Mode::Guest(..)) => {
             app.add_systems(Last, capture_book);
             return;
@@ -55,15 +59,20 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
 
 /// Hit the native HUD on the 960 x 540 two-window test fixture. This only
 /// changes the guest's simulated pointer, never the operating system cursor.
-pub(super) fn pointer(elapsed: f32, commands: &mut Commands, buttons: &mut ButtonInput<MouseButton>) {
+pub(super) fn pointer(elapsed: f32, targeting: bool, commands: &mut Commands, buttons: &mut ButtonInput<MouseButton>) {
     let mut down = false;
-    for (at, x, y) in [
-        (7., 30., 148.),    // third portrait
-        (9., 67., 528.),    // third quickbar slot
-        (11., 498., 10.),   // map
-        (14.5, 700., 102.), // close map
-        (16., 415., 10.),   // spells / talents
-    ] {
+    let points: &[(f32, f64, f64)] = if targeting {
+        &[(15., 30., 29.)] // first portrait while aiming
+    } else {
+        &[
+            (7., 30., 148.),    // third portrait
+            (9., 67., 528.),    // third quickbar slot
+            (11., 498., 10.),   // map
+            (14.5, 700., 102.), // close map
+            (16., 415., 10.),   // spells / talents
+        ]
+    };
+    for &(at, x, y) in points {
         if (at - 0.6..at + 0.65).contains(&elapsed) {
             commands.queue(move |world: &mut World| {
                 world
@@ -77,6 +86,105 @@ pub(super) fn pointer(elapsed: f32, commands: &mut Commands, buttons: &mut Butto
         buttons.press(MouseButton::Left);
     } else {
         buttons.release(MouseButton::Left);
+    }
+}
+
+#[derive(Resource, Default)]
+struct TargetingStills {
+    placed: bool,
+    targeted: bool,
+    idle: bool,
+    after: bool,
+}
+
+pub(super) fn targeting_stills(elapsed: f32, commands: &mut Commands) {
+    if (1.0..1.6).contains(&elapsed) {
+        commands.queue(|world: &mut World| {
+            if !std::mem::replace(&mut world.get_resource_or_init::<TargetingStills>().placed, true)
+                && let Some(mut camera) = world.get_resource_mut::<crate::camera::GameCamera>()
+            {
+                let yaw = camera.yaw();
+                camera.set_view(Some(yaw + std::f32::consts::PI), None, Some(1.));
+            }
+        });
+    }
+    if (12.0..12.6).contains(&elapsed) {
+        commands.queue(|world: &mut World| {
+            if std::mem::replace(&mut world.get_resource_or_init::<TargetingStills>().targeted, true) {
+                return;
+            }
+            let slot = crate::scripting::rules::with_tables(world, |game| {
+                use paragon_core::{game::combat::ability, tables::abi_base};
+                let actor = paragon_core::game::party::selection::controlled(game.world.party_state());
+                let bar = game.world.interface().quickbars.get(&actor)?;
+                let mut selected = None;
+                for (&(page, n), entry) in &bar.slots {
+                    if page != bar.current || entry.is_item() || !(0..50).contains(&n) {
+                        continue;
+                    }
+                    let mask = abi_base::target_type(game.tables, entry.ability).unwrap_or_default();
+                    eprintln!("NATIVE test slot={} id={} mask={mask}", n + 1, entry.ability);
+                    if mask & ability::TARGET_FRIENDLY != 0 && mask & ability::TARGET_HOSTILE == 0 {
+                        selected.get_or_insert(n as u8 + 1);
+                    }
+                }
+                selected
+            });
+            if let Some(slot) = slot {
+                super::controls::test_slot(world, slot);
+            }
+        });
+    }
+    let label = if (5.5..6.5).contains(&elapsed) {
+        "idle"
+    } else if (19.8..20.8).contains(&elapsed) {
+        "after"
+    } else {
+        return;
+    };
+    commands.queue(move |world: &mut World| {
+        let mut stills = world.get_resource_or_init::<TargetingStills>();
+        let captured = if label == "idle" {
+            &mut stills.idle
+        } else {
+            &mut stills.after
+        };
+        if std::mem::replace(captured, true) {
+            return;
+        }
+        let Some((path, _)) = &Settings::in_world(world).startup.screenshot else {
+            return;
+        };
+        let path = format!("{path}-{label}.png");
+        world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+    });
+}
+
+fn capture_aim(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    input: Option<Res<paragon_core::input::InputState>>,
+    mut state: Local<(Option<Instant>, bool)>,
+) {
+    let Some((path, _)) = &settings.startup.screenshot else {
+        return;
+    };
+    if state.1 {
+        return;
+    }
+    let Some(aim) = input.as_deref().and_then(|i| i.aim.aim()) else {
+        state.0 = None;
+        return;
+    };
+    if state.0.get_or_insert_with(Instant::now).elapsed().as_secs_f32() > 0.8 {
+        state.1 = true;
+        eprintln!(
+            "NATIVE guest cursor {} {:?} mask={}",
+            aim.ability, aim.shape, aim.target_type
+        );
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(format!("{path}-aim.png")));
     }
 }
 

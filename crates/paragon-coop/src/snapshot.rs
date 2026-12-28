@@ -11,10 +11,41 @@ pub struct Snapshot {
     pub area_tag: String,
     /// Host ID, resolved to a local active companion by the guest.
     pub actor: Option<u32>,
+    /// Host-issued targeting generation and the ability to aim on the guest's own cursor.
+    pub aim: Option<(u32, i32)>,
+    /// Active timers for this actor only, keyed by ability and item tag. Both times are in seconds.
+    pub cooldowns: Vec<(i32, String, f32, f32)>,
+    /// Active sustained abilities on this actor.
+    pub modes: Vec<i32>,
     pub paused: bool,
+    /// Only tactical pause permits orders while the simulation is stopped.
+    pub tactical_pause: bool,
     pub message: String,
     pub world_ms: i64,
     pub units: Vec<Unit>,
+    pub props: Vec<Prop>,
+}
+
+/// A door or placeable to match against existing objects in the guest area.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prop {
+    pub id: u32,
+    pub tag: String,
+    pub template: String,
+    pub position: [f32; 3],
+    pub door: bool,
+    pub state: i32,
+}
+
+impl Prop {
+    pub fn valid(&self) -> bool {
+        super::object_id(self.id)
+            && (0..=65535).contains(&self.state)
+            && label(&self.tag, 192)
+            && label(&self.template, 192)
+            && self.position.iter().all(|n| n.abs() <= 1_000_000.0)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -62,13 +93,59 @@ impl Unit {
 
 impl Snapshot {
     pub const MAX_UNITS: usize = 128;
+    pub const MAX_PROPS: usize = 128;
+    pub const MAX_COOLDOWNS: usize = 128;
+    pub const MAX_MODES: usize = 64;
+
+    pub fn accepts_input(&self) -> bool {
+        self.actor.is_some() && (!self.paused || self.tactical_pause)
+    }
+
+    pub fn valid_cooldown(ability: i32, tag: &str, left: f32, duration: f32) -> bool {
+        (1..=super::MAX_TALENT_ID).contains(&ability)
+            && label(tag, 192)
+            && 0.0 < left
+            && left <= duration
+            && duration <= 86_400.0
+    }
+
+    fn valid_abilities(&self) -> bool {
+        if !self.actor.is_some_and(super::object_id) {
+            return self.aim.is_none() && self.cooldowns.is_empty() && self.modes.is_empty();
+        }
+        let abilities = 1..=super::MAX_TALENT_ID;
+        if self
+            .aim
+            .is_some_and(|(generation, id)| generation == 0 || !abilities.contains(&id))
+            || self.cooldowns.len() > Self::MAX_COOLDOWNS
+            || self.modes.len() > Self::MAX_MODES
+        {
+            return false;
+        }
+        let mut modes = HashSet::with_capacity(self.modes.len());
+        let mut timers = HashSet::with_capacity(self.cooldowns.len());
+        self.modes.iter().all(|&id| abilities.contains(&id) && modes.insert(id))
+            && self.cooldowns.iter().all(|(id, tag, left, duration)| {
+                Self::valid_cooldown(*id, tag, *left, *duration) && timers.insert((*id, tag.to_ascii_lowercase()))
+            })
+    }
 
     /// A disconnected or loading host may send an empty snapshot without a controlled actor.
     pub fn valid(&self) -> bool {
-        if self.units.len() > Self::MAX_UNITS || !label(&self.area_tag, 192) || !label(&self.message, 512) {
+        if self.units.len() > Self::MAX_UNITS
+            || self.props.len() > Self::MAX_PROPS
+            || !label(&self.area_tag, 192)
+            || !label(&self.message, 512)
+        {
             return false;
         }
-        let mut ids = HashSet::with_capacity(self.units.len());
+        if self.tactical_pause && (!self.paused || !self.actor.is_some_and(super::object_id)) {
+            return false;
+        }
+        if !self.valid_abilities() {
+            return false;
+        }
+        let mut ids = HashSet::with_capacity(self.units.len() + self.props.len());
         let mut hero = false;
         let mut assigned = self.actor.is_none();
         for unit in &self.units {
@@ -77,10 +154,10 @@ impl Snapshot {
             }
             hero |= unit.hero;
             if self.actor == Some(unit.id) {
-                assigned = unit.party && !unit.hero && !unit.dead && unit.hp >= 1.0;
+                assigned = super::object_id(unit.id) && unit.party && !unit.dead && unit.hp >= 1.0;
             }
         }
-        assigned
+        assigned && self.props.iter().all(|prop| prop.valid() && ids.insert(prop.id))
     }
 }
 
@@ -89,7 +166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_living_companion_can_hold_the_guest_seat() {
+    fn only_a_living_party_member_can_hold_the_guest_seat() {
         let mut frame = Snapshot::default();
         assert!(frame.valid());
         frame.actor = Some(7);
@@ -102,13 +179,139 @@ mod tests {
         });
         assert!(frame.valid());
         frame.units[0].hero = true;
-        assert!(!frame.valid());
+        assert!(frame.valid());
         frame.units[0].hero = false;
         frame.units[0].dead = true;
         assert!(!frame.valid());
         frame.units[0].dead = false;
         frame.units[0].party = false;
         assert!(!frame.valid());
+    }
+
+    #[test]
+    fn props_are_bounded_and_unambiguous_with_units() {
+        let mut frame = Snapshot::default();
+        let prop = |id| Prop {
+            id,
+            ..Default::default()
+        };
+        frame.props = (1..=Snapshot::MAX_PROPS as u32).map(prop).collect();
+        assert!(frame.valid());
+        frame.props.push(prop(999));
+        assert!(!frame.valid());
+        frame.props.pop();
+        frame.props[0].id = 2;
+        assert!(!frame.valid());
+        frame.props[0] = prop(1);
+        frame.units.push(Unit {
+            id: 1,
+            ..Unit::default()
+        });
+        assert!(!frame.valid());
+        for invalid in [
+            prop(0),
+            prop(u32::MAX),
+            Prop { state: -1, ..prop(1) },
+            Prop {
+                state: 65536,
+                ..prop(1)
+            },
+            Prop {
+                position: [f32::NAN; 3],
+                ..prop(1)
+            },
+            Prop {
+                template: "x".repeat(193),
+                ..prop(1)
+            },
+        ] {
+            assert!(!invalid.valid());
+        }
+    }
+
+    #[test]
+    fn only_a_tactical_pause_keeps_orders_enabled_while_paused() {
+        let mut frame = Snapshot {
+            paused: true,
+            tactical_pause: true,
+            units: vec![Unit {
+                id: 8,
+                hp: 10.,
+                party: true,
+                ..Unit::default()
+            }],
+            ..Snapshot::default()
+        };
+        assert!(!frame.valid() && !frame.accepts_input());
+        frame.actor = Some(8);
+        assert!(frame.valid() && frame.accepts_input());
+        frame.paused = false;
+        assert!(!frame.valid());
+        frame.tactical_pause = false;
+        assert!(frame.valid() && frame.accepts_input());
+        frame.paused = true;
+        assert!(frame.valid() && !frame.accepts_input());
+    }
+
+    #[test]
+    fn only_a_valid_companion_can_receive_a_bounded_aim() {
+        let mut frame = Snapshot {
+            aim: Some((1, 200_123)),
+            units: vec![Unit {
+                id: 8,
+                hp: 10.,
+                party: true,
+                ..Unit::default()
+            }],
+            ..Snapshot::default()
+        };
+        assert!(!frame.valid());
+        frame.actor = Some(8);
+        assert!(frame.valid());
+        for bad in [(0, 1), (1, 0), (1, -1), (1, crate::MAX_TALENT_ID + 1)] {
+            frame.aim = Some(bad);
+            assert!(!frame.valid());
+        }
+    }
+
+    #[test]
+    fn replicated_cooldowns_and_modes_are_bounded_and_unique_per_actor() {
+        let mut frame = Snapshot {
+            cooldowns: vec![(3, "staff".into(), 1., 4.), (3, "tome".into(), 2., 2.)],
+            modes: vec![4, 5],
+            ..Snapshot::default()
+        };
+        assert!(!frame.valid_abilities());
+        frame.actor = Some(7);
+        assert!(frame.valid_abilities());
+        frame.cooldowns.push((3, "Staff".into(), 3., 9.));
+        assert!(!frame.valid_abilities());
+        frame.cooldowns.pop();
+        for id in [0, -1, 4, crate::MAX_TALENT_ID + 1] {
+            frame.modes.push(id);
+            assert!(!frame.valid_abilities());
+            frame.modes.pop();
+        }
+        frame.modes = (1..=Snapshot::MAX_MODES as i32 + 1).collect();
+        assert!(!frame.valid_abilities());
+        frame.modes.clear();
+        frame.cooldowns = (1..=Snapshot::MAX_COOLDOWNS as i32 + 1)
+            .map(|id| (id, String::new(), 1., 1.))
+            .collect();
+        assert!(!frame.valid_abilities());
+        frame.cooldowns.pop();
+        assert!(frame.valid_abilities());
+        for (id, tag, left, duration) in [
+            (0, "", 1., 1.),
+            (1, "bad\n", 1., 1.),
+            (1, "", 0., 1.),
+            (1, "", 2., 1.),
+            (1, "", f32::NAN, 1.),
+            (1, "", 1., f32::INFINITY),
+            (1, "", 1., 86_401.),
+        ] {
+            assert!(!Snapshot::valid_cooldown(id, tag, left, duration));
+        }
     }
 
     #[test]

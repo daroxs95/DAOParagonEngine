@@ -2,6 +2,10 @@
 //! renders a local world and submits only the controls of an eligible party member.
 pub(crate) mod controls;
 #[cfg(feature = "gui")]
+mod gear;
+#[cfg(feature = "gui")]
+pub(crate) mod leveling;
+#[cfg(feature = "gui")]
 mod menu_test;
 #[cfg(feature = "gui")]
 pub(crate) mod menus;
@@ -108,6 +112,7 @@ struct Hosting {
     generation: Option<u32>,
     initial: bool,
     held: bool,
+    refresh_after: Option<Instant>,
     trace: Trace,
 }
 
@@ -149,6 +154,7 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
                 generation: None,
                 initial: true,
                 held: false,
+                refresh_after: None,
                 trace: Trace::new(),
             });
             app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
@@ -272,7 +278,9 @@ fn host_frame(world: &mut World) {
                 && keys.just_pressed(key)
         })
     };
-    let refresh = shortcut(KeyCode::F11) || session.trace.refresh_due();
+    let refresh = shortcut(KeyCode::F11)
+        || session.trace.refresh_due()
+        || session.refresh_after.is_some_and(|at| Instant::now() >= at);
     if shortcut(KeyCode::F12) {
         end_host(world, &session, "Closed by host");
         return;
@@ -299,6 +307,7 @@ fn host_frame(world: &mut World) {
                         eprintln!("NATIVE checkpoint published");
                     }
                     session.initial = true;
+                    session.refresh_after = None;
                     session.last = None;
                 }
                 Err(e) => {
@@ -312,6 +321,7 @@ fn host_frame(world: &mut World) {
     let packet = session.host.input();
     let current = packet.map(|(id, _)| id);
     if session.connection != current {
+        session.refresh_after = None;
         party::drive(world, None);
         session.connection = current;
         session.last = None;
@@ -349,13 +359,33 @@ fn host_frame(world: &mut World) {
             cycle: input.next,
             companion: input.companion,
             cycle_enemy: input.cycle_enemy,
-            attack: input.attack,
-            ability: input.ability,
-            slot: input.slot,
-            talent: input.talent,
+            action: input,
         }),
     );
     session.preferred = guest.actor.or(session.preferred);
+    // Let both writes from a drag arrive before refreshing the guest's save.
+    // Never carry an item or level request across a change of actor or epoch.
+    #[cfg(feature = "gui")]
+    if let Some(action) = input.gear
+        && let Some(actor) = guest.actor
+        && (!guest.paused || guest.tactical_pause)
+        && input.caster == Some(actor)
+        && !input.next
+        && input.companion.is_none()
+    {
+        let changed = gear::apply(world, actor, action);
+        if session.trace.enabled {
+            eprintln!("NATIVE gear action {action:?} accepted={changed}");
+        }
+        if changed
+            || matches!(
+                action,
+                paragon_coop::GearAction::LevelUp { .. } | paragon_coop::GearAction::AutoLevelUp
+            )
+        {
+            session.refresh_after = Some(Instant::now() + Duration::from_millis(450));
+        }
+    }
     if session.last.is_none_or(|t| t.elapsed() >= UPDATE_STEP) {
         session.last = Some(Instant::now());
         // A transition can open straight into a cutscene. Keep the guest on its previous
@@ -365,6 +395,10 @@ fn host_frame(world: &mut World) {
         } else {
             Snapshot::default()
         };
+        state.tactical_pause = state.actor.is_some() && guest.tactical_pause;
+        if state.accepts_input() {
+            state.aim = guest.aim;
+        }
         state.message = status::message(world, &guest);
         let label = if guest.actor.is_some() {
             format!("Player 2  ·  {}   {:.0}/{:.0} HP", guest.name, guest.hp, guest.max_hp)
@@ -407,12 +441,66 @@ fn load_next(world: &mut World, data: &[u8], epoch: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Only send targets assigned by the most recent snapshot. An unmapped click
+/// must not become an attack on the nearest creature or change companions.
+fn prepare_action(world: &World, mut keys: Input, state: &Snapshot) -> Input {
+    use paragon_coop::AimPick;
+    if keys.next || keys.companion.is_some() {
+        return Input {
+            next: keys.next,
+            companion: keys.companion,
+            ..Default::default()
+        };
+    }
+    if let Some((generation, AimPick::Object(id))) = keys.pick {
+        keys.pick = replica::host_id(world, id).map(|target| (generation, AimPick::Object(target)));
+    }
+    if keys.pick.is_some() || keys.ability {
+        keys.interact = None;
+        keys.attack = false;
+        keys.attack_target = None;
+    } else if let Some(local) = keys.attack_target {
+        keys.attack_target = replica::host_id(world, local);
+        keys.attack = keys.attack_target.is_some();
+    } else if let Some(local) = keys.interact {
+        keys.interact = replica::host_id(world, local);
+    }
+    if keys.pause.is_some() {
+        keys.pause = Some(!state.tactical_pause);
+    }
+    if keys.pause.is_some()
+        || keys.pick.is_some()
+        || keys.ability
+        || keys.attack
+        || keys.interact.is_some()
+        || keys.gear.is_some()
+        || keys.walk.is_some()
+    {
+        keys.caster = state.actor;
+    }
+    keys
+}
+
+#[cfg(feature = "gui")]
+fn pending_edit(world: &mut World, state: &Snapshot) -> Option<Input> {
+    let actor = rules::has_rules(world)
+        .then(|| paragon_core::game::party::selection::controlled(rules::rules(world).party_state()))
+        .filter(|&local| state.accepts_input() && replica::host_id(world, local) == state.actor);
+    let action = gear::take(world, actor)?;
+    Some(Input {
+        gear: Some(action),
+        caster: state.actor,
+        ..Input::default()
+    })
+}
+
 fn guest_frame(world: &mut World) {
     let Some(mut guest) = world.remove_resource::<Joining>() else {
         return;
     };
     let update = guest.client.poll();
     if matches!(update, GuestUpdate::Offline) {
+        controls::sync_aim(world, None, None);
         eprintln!("Player 2 disconnected. Start the join launcher again to reconnect.");
         #[cfg(feature = "gui")]
         menus::close(world);
@@ -438,12 +526,13 @@ fn guest_frame(world: &mut World) {
             guest.pending = Some((epoch, bytes));
         }
         #[cfg(feature = "gui")]
-        GuestUpdate::World(_) if guest.pending.is_none() && menus::open(world) => {
+        GuestUpdate::World(state) if guest.pending.is_none() && menus::open(world) => {
+            controls::sync_aim(world, None, None);
             // A guest can read the local book without giving up the seat or pausing the host.
             controls::sample(world, false);
             sampled = true;
-            input = Some(Input::default());
-            label = "Local menu  ·  Esc to return  ·  Game continues".into();
+            input = Some(pending_edit(world, &state).unwrap_or_default());
+            label = "Esc to return".into();
             status::show(world, "");
         }
         GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
@@ -457,23 +546,27 @@ fn guest_frame(world: &mut World) {
                     return;
                 }
             };
-            let playable = actor.is_some() && !state.paused;
+            let playable = actor.is_some() && state.accepts_input();
             if actor.is_some()
                 && let Some((yaw, pitch, zoom)) = guest.orbit.take()
                 && let Some(mut camera) = world.get_resource_mut::<crate::camera::GameCamera>()
             {
                 camera.set_view(Some(yaw), Some(pitch), Some(zoom));
             }
+            controls::sync_aim(world, actor.filter(|_| playable), state.aim.filter(|_| playable));
             let keys = controls::sample(world, playable);
             #[cfg(feature = "gui")]
             let keys = menus::take_talent(world, actor.filter(|_| playable), keys);
+            let keys = prepare_action(world, keys, &state);
+            #[cfg(feature = "gui")]
+            let keys = pending_edit(world, &state).unwrap_or(keys);
             sampled = true;
             // A neutral packet is also the acknowledgement that this save finished loading.
             input = Some(if playable { keys } else { Input::default() });
             label = if !state.message.is_empty() {
                 state.message.clone()
             } else if playable {
-                "Tab switch  ·  T target  ·  1–0 ability  ·  P talents  ·  M map  ·  Esc menu".into()
+                "Space pause  ·  Tab switch  ·  1–0 ability  ·  P talents  ·  M map  ·  Esc menu".into()
             } else {
                 "Waiting for a companion".into()
             };
@@ -492,6 +585,7 @@ fn guest_frame(world: &mut World) {
         }
     }
     if !sampled {
+        controls::sync_aim(world, None, None);
         controls::sample(world, false);
         status::show(world, &label);
     }
@@ -562,6 +656,7 @@ impl Trace {
             && !keys.attack
             && !keys.next
             && !keys.ability
+            && keys.pick.is_none()
         {
             return;
         }
@@ -577,7 +672,7 @@ impl Trace {
             .map(|p| p.to_array())
             .or_else(|| actor.and_then(|id| w.place(id)).map(|p| p.position.to_array()));
         eprintln!(
-            "NATIVE {role} tick={} units={} actor={actor:?} pos={position:?} camera={heading:.2} paused={} motion={:.1} next={} attack={} skill={} {}",
+            "NATIVE {role} tick={} units={} actor={actor:?} pos={position:?} camera={heading:.2} paused={} motion={:.1} next={} attack={} skill={} aim={:?} pick={:?} cooldowns={} {}",
             state.world_ms,
             state.units.len(),
             state.paused,
@@ -585,6 +680,9 @@ impl Trace {
             keys.next,
             keys.attack,
             keys.ability,
+            state.aim,
+            keys.pick,
+            state.cooldowns.len(),
             state.message
         );
     }

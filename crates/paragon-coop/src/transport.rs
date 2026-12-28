@@ -12,10 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-const MAGIC: &[u8; 8] = b"DAONAT03";
+const MAGIC: &[u8; 8] = b"DAONAT04";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
-const SNAP_LIMIT: usize = 256 * 1024;
-const INPUT_LIMIT: usize = 512;
+// Includes two bounded lists of world objects and escaped labels in a crowded area.
+const SNAP_LIMIT: usize = 384 * 1024;
+// Includes a bounded level-up plan. No client strings or arbitrary commands.
+const INPUT_LIMIT: usize = 768;
 const TICK: Duration = Duration::from_millis(33);
 const TIMEOUT: Duration = Duration::from_secs(8);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -157,7 +159,7 @@ impl Host {
         }
         let mut server = self.shared.lock().unwrap();
         server.state = data.into();
-        server.playing = snapshot.actor.is_some() && !snapshot.paused;
+        server.playing = snapshot.accepts_input();
         if !server.playing
             && let Some(s) = server.seat.as_mut()
         {
@@ -519,6 +521,74 @@ mod tests {
     }
 
     #[test]
+    fn targeting_and_character_actions_fit_the_input_frame() {
+        let mut cmd = Command {
+            epoch: u32::MAX,
+            seq: u32::MAX,
+            ready: true,
+            input: Input {
+                seq: u32::MAX,
+                x: -f32::MIN_POSITIVE,
+                y: -f32::MIN_POSITIVE,
+                yaw: -f32::MIN_POSITIVE,
+                zoom: 12.345678,
+                pause: Some(false),
+                caster: Some(u32::MAX - 1),
+                pick: Some((u32::MAX, crate::AimPick::Point([-f32::MIN_POSITIVE; 3]))),
+                ..Input::default()
+            },
+        };
+        assert!(cmd.input.valid());
+        assert!(serde_json::to_vec(&cmd).unwrap().len() <= INPUT_LIMIT);
+        cmd.input.pick = None;
+        cmd.input.gear = Some(crate::GearAction::LevelUp {
+            attributes: [100; 6],
+            abilities: [crate::MAX_TALENT_ID; 16],
+            specialization: crate::MAX_TALENT_ID,
+        });
+        assert!(cmd.input.valid());
+        assert!(serde_json::to_vec(&cmd).unwrap().len() <= INPUT_LIMIT);
+    }
+
+    #[test]
+    fn crowded_area_with_escaped_labels_fits_the_snapshot_frame() {
+        let label = "\\".repeat(192);
+        let mut state = Snapshot {
+            area_tag: label.clone(),
+            message: "\\".repeat(512),
+            actor: Some(1),
+            modes: (1..=Snapshot::MAX_MODES as i32).collect(),
+            cooldowns: (1..=Snapshot::MAX_COOLDOWNS as i32)
+                .map(|id| (id, label.clone(), 1., 2.))
+                .collect(),
+            ..Snapshot::default()
+        };
+        for id in 1..=Snapshot::MAX_UNITS as u32 {
+            state.units.push(Unit {
+                id,
+                tag: label.clone(),
+                template: label.clone(),
+                hp: 10.,
+                party: id == 1,
+                position: [-f32::MIN_POSITIVE; 3],
+                ..Unit::default()
+            });
+        }
+        for id in 1..=Snapshot::MAX_PROPS as u32 {
+            state.props.push(crate::Prop {
+                id: id + Snapshot::MAX_UNITS as u32,
+                tag: label.clone(),
+                template: label.clone(),
+                position: [-f32::MIN_POSITIVE; 3],
+                door: true,
+                state: 65535,
+            });
+        }
+        assert!(state.valid());
+        assert!(serde_json::to_vec(&state).unwrap().len() <= SNAP_LIMIT);
+    }
+
+    #[test]
     fn two_native_endpoints_require_invite_and_epoch_and_reconnect() {
         let ip = Ipv4Addr::LOCALHOST;
         let invite = Invite::new(ip).unwrap();
@@ -548,24 +618,69 @@ mod tests {
             Some(Input {
                 y: 1.,
                 attack: true,
+                attack_target: Some(13),
+                caster: Some(7),
                 ..Input::default()
             }),
         );
-        eventually(|| host.input().is_some_and(|(_, i)| i.attack && i.y == 1.));
+        eventually(|| {
+            host.input()
+                .is_some_and(|(_, i)| i.attack && i.y == 1. && i.caster == Some(7) && i.attack_target == Some(13))
+        });
         assert!(!host.input().unwrap().1.attack);
         guest.submit(
             epoch,
             Some(Input {
                 ability: true,
                 talent: Some(300_100),
+                caster: Some(7),
                 ..Input::default()
             }),
         );
         eventually(|| {
             host.input()
-                .is_some_and(|(_, i)| i.ability && i.talent == Some(300_100))
+                .is_some_and(|(_, i)| i.ability && i.talent == Some(300_100) && i.caster == Some(7))
         });
         assert!(host.input().unwrap().1.talent.is_none());
+        let mut aiming = snap.clone();
+        aiming.paused = true;
+        aiming.tactical_pause = true;
+        aiming.aim = Some((11, 300_100));
+        aiming.cooldowns.push((17, String::new(), 1., 4.));
+        aiming.modes.push(23);
+        host.publish(&aiming).unwrap();
+        eventually(|| matches!(guest.poll(), GuestUpdate::World(s) if *s == aiming));
+        let pick = Some((11, crate::AimPick::Point([24.5, 3.2, -1.])));
+        guest.submit(
+            epoch,
+            Some(Input {
+                caster: Some(7),
+                pick,
+                pause: Some(false),
+                ..Input::default()
+            }),
+        );
+        eventually(|| {
+            host.input()
+                .is_some_and(|(_, i)| i.caster == Some(7) && i.pick == pick && i.pause == Some(false))
+        });
+        let idle = host.input().unwrap().1;
+        assert!(idle.pick.is_none() && idle.pause.is_none());
+        aiming.tactical_pause = false;
+        host.publish(&aiming).unwrap();
+        eventually(|| matches!(guest.poll(), GuestUpdate::World(s) if *s == aiming));
+        guest.submit(
+            epoch,
+            Some(Input {
+                pause: Some(false),
+                caster: Some(7),
+                pick,
+                ..Input::default()
+            }),
+        );
+        thread::sleep(3 * TICK);
+        let blocked = host.input().unwrap().1;
+        assert!(blocked.pick.is_none() && blocked.pause.is_none());
         save[55] = 23;
         host.checkpoint(save.clone()).unwrap();
         assert!(host.input().is_none());

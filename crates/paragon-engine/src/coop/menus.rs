@@ -33,12 +33,14 @@ pub(super) fn hotkey(keys: &ButtonInput<KeyCode>, top: Screen) -> Option<KeyMess
     .map(|(_, screen)| KeyMessage::ToggleScreen(screen.name()))
 }
 
-/// Keep world clicks out of the local rules engine. Portraits and the quickbar
-/// are handled separately by the host-validated companion input path.
+/// The quickbar needs native mouse events for drag and drop. Its activation
+/// and edit messages are intercepted before they reach the local rules engine.
 pub(crate) fn interactive(movie: &str) -> bool {
     matches!(
         movie,
         "navbar"
+            | "quickbar"
+            | "levelup"
             | "minimap"
             | "bookfront"
             | "bookback"
@@ -58,11 +60,17 @@ pub(super) fn open(world: &World) -> bool {
     world
         .get_resource::<SharedTree>()
         .is_some_and(|tree| tree.lock().any_screen())
-        || (rules::has_rules(world) && rules::rules(world).game_mode_controller().mode() == GameMode::Gui)
+        || (rules::has_rules(world)
+            && matches!(
+                rules::rules(world).game_mode_controller().mode(),
+                GameMode::Gui | GameMode::CharGen
+            ))
 }
 
 pub(super) fn close(world: &mut World) {
+    super::leveling::close(world);
     world.remove_resource::<Talent>();
+    let _ = super::gear::take(world, None);
     if let Some(tree) = world.get_resource::<SharedTree>().cloned()
         && rules::has_rules(world)
         && open(world)
@@ -119,6 +127,12 @@ fn allowed_screen(name: &str) -> bool {
 pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
     let (path, args) = message.split_once(' ').unwrap_or((message, ""));
     let name = path.strip_prefix("GUI.").unwrap_or(path);
+    if let Some(result) = super::leveling::consume(w, tree, name, args) {
+        return result;
+    }
+    if super::gear::consume(w, tree, name, args) {
+        return true;
+    }
     if matches!(
         name,
         "ToggleFullScreenGUIMessage" | "PopGUIScreenMessage" | "SetFullScreenGUI"
@@ -146,7 +160,6 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
             let caster = fields.next().and_then(|v| v.parse::<i64>().ok());
             let item = fields.next().and_then(|v| v.parse::<i64>().ok());
             if let Some(id) = id.filter(|id| (1..=paragon_coop::MAX_TALENT_ID).contains(id))
-                && actor != w.hero()
                 && w.abilities(actor).is_some_and(|a| a.holds(id))
                 && caster.is_none_or(|v| v == i64::from(actor) || v == -1 || v == 0)
                 && item.is_none_or(|v| matches!(v, 0 | -1 | 4294967295))
@@ -163,6 +176,8 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
         }
         // Display hooks, tooltips, read-only inventory filters and book navigation.
         "PopGUIScreen"
+        | "StartDragging"
+        | "StopDragging"
         | "GameModeController.PopGUIScreen"
         | "PopGUIScreenMessage"
         | "HideFullScreenGUI"
@@ -180,6 +195,10 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
         | "GUIInventory.SetItemListFilter"
         | "GUIInventory.SetBackpackSort"
         | "GUIItemExamine.ShowItemExamine"
+        // Local UI preferences. Each player can expand and unlock their
+        // own bar without altering the other player's layout.
+        | "Party.QuickbarLocked"
+        | "Party.QuickbarExpandValue"
         | "Player.MapZoom"
         | "Player.LegendVisible"
         | "Area.OnMinimapScaleChanged"
@@ -253,7 +272,10 @@ mod tests {
         let mut esc = ButtonInput::default();
         esc.press(KeyCode::Escape);
         assert_eq!(hotkey(&esc, Screen::Map), Some(KeyMessage::PopGUIScreen));
+        assert!(!consume(&mut w, &tree, "Party.QuickbarLocked 0"));
+        assert!(!consume(&mut w, &tree, "Party.QuickbarExpandValue 1"));
         for message in [
+            "Party.HoldPositions 1",
             "SaveLoad.SaveGame 1",
             "GameModeController.PushGUIScreen SaveLoad",
             "GameModeController.PerformUseObject 1 2 3",

@@ -36,6 +36,9 @@ pub(super) fn message(world: &World, guest: &GuestView) -> String {
         return blocked(mode).into();
     }
     if rules.paused() {
+        if guest.tactical_pause {
+            return String::new();
+        }
         return "Player 1 paused the game".into();
     }
     if !guest.status.is_empty() {

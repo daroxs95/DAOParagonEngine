@@ -40,6 +40,20 @@ mod contract_tests;
 pub use records::{Container, Durability, Key, Labels, Lock, NO_ROOM, Rooms, Trap, TrapChecks};
 pub use state_machine::{Look, StateRow};
 pub use transitions::removed_when_dead;
+/// Apply only an existing, locally defined state to a matched drawing. Avoid
+/// script events, inventory changes and the at-once destruction path.
+#[cfg(feature = "coop")]
+pub fn mirror_state(game: &mut crate::game::Game<'_>, object: u32, state: i32) {
+    if let Some(model) = game.world.model_state(object)
+        && game.world.placeable(object).is_some_and(|p| p.state() != state)
+        && game
+            .tables
+            .placeable_state_count(model.appearance)
+            .is_some_and(|n| (0..n).contains(&state))
+    {
+        transitions::set_placeable_state(game, object, state);
+    }
+}
 pub use transitions::{
     action_unless_plot, base_type, base_type_of, is_usable_now, placeable_action, placeable_animation_done, state_of,
 };

@@ -1,6 +1,6 @@
 # Native companion co-op
 
-Both players run the same Windows x64 build of **paragon.exe**. Each PC renders its own 3D world, HUD and camera from a local installation of Dragon Age: Origins. Player 1 runs the campaign. Player 2 controls an existing companion. This is an experimental engine fork.
+Both players run the same Windows x64 build of **paragon.exe**. Each PC renders its own world, HUD and camera from a local installation of Dragon Age: Origins. Player 1 hosts the campaign. Player 2 can control one available party member at a time, including the hero. This is an experimental engine fork.
 
 ## Start from the game
 
@@ -26,7 +26,9 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 
 ## Pausing and ending a session
 
-- **Esc** opens Player 1's pause menu. Player 2 sees the reason for the pause in the game's own ribbon. Resume play to continue together.
+- Either player can press **Space** to pause or resume during exploration and combat. You can still select characters, aim and issue orders while tactically paused. No enemy is needed.
+- **Esc** opens Player 1's pause menu. Player 2 sees the reason for the pause in the game's own ribbon. Player 1 must close that menu to continue. Player 2's own menu is local.
+
 - **Ctrl+Shift+F12** ends co-op and lets Player 1 continue the campaign solo.
 - **Return to the main menu** ends co-op and takes Player 1 to the title screen. **Quit to desktop** closes Player 1's game.
 
@@ -39,25 +41,29 @@ When the session ends, Player 2 sees **Session ended** for four seconds and the 
 | Player 2 | Action |
 | --- | --- |
 | W A S D | Move relative to the guest camera |
-| Right-click nearby ground | Steer toward a reachable point for up to six seconds |
+| Right-click | Move to a ground point, attack a hostile or interact with a world object |
 | Q / E or drag the right mouse button | Rotate the local camera |
 | Up / Down, mouse wheel or + / − | Tilt or zoom |
-| Tab | Cycle eligible companions |
-| F1–F4 or click a portrait | Request the party member at that portrait position, counting from the top |
-| T | Cycle the companion's detected enemies within 25 m. The selected name appears in the game. |
-| Space or right-click a hostile | Attack the selected enemy, or the nearest detected enemy if none is selected |
-| R | Request an offensive ability from the current quickbar |
-| 1 through 0 or click one of the first ten quickbar slots | Use an eligible self-targeted or offensive ability or toggle a sustained ability |
-| P / K | Browse talents or spells / skills |
-| M / J | Browse the local area map / journal |
-| C / I | Browse character records / inventory |
-| Esc | Back out of a screen, or open the guest's own menu |
+| Tab | Cycle available party members |
+| F1–F4, a portrait or a character in the world | Select an available party member |
+| Space | Pause or resume for both players |
+| 1 through 0, quickbar click or ability book | Use a spell, talent, sustained mode or usable quickbar item |
+| Left-click while aiming | Choose a world target, party portrait or ground point as allowed by that ability |
+| Alt with a shortcut or quickbar click | Target yourself when the ability allows it |
+| T | Cycle detected enemies within 25 m |
+| / | Switch weapon sets |
+| P / K | Open talents or spells / skills |
+| M / J | Open the local area map / journal |
+| C / I | Open character records / inventory |
+| Esc | Cancel aiming, go back or open the guest's menu |
 
-Player 2 can browse the local game screens while Player 1 keeps playing. Movement and combat requests stop while a guest menu is open. Close it with **Esc** to return to live play. Quitting the guest leaves the host running. Player 1 controls saving, loading, equipment changes, leveling and world travel. Data on the guest's local screens may lag until the next checkpoint.
+**Choosing a character.** The host's selection takes priority. If both players choose the same character, Player 2 switches to another eligible member or waits. Have Player 1 select a companion alone to free the hero. Selecting the entire party on Player 1 leaves nobody free for Player 2.
 
-Target selection clears on pause, companion change or loss of the target. Right-clicking an enemy requests an attack using the same targeting rules as Space. Use T to choose a different target. The ribbon at the top shows the target and brief action feedback during play. It also tells Player 2 when Player 1 is in a menu, conversation or cutscene.
+**Using an ability.** The host runs the game's normal ability and targeting rules for the character you control. Self-casts can activate immediately. If a cursor appears, choose a valid target or press **Esc** or right-click to cancel. A portrait click while aiming targets that person. Try choosing a friendly spell and clicking a party portrait in a quiet area. Combat, equipment, resource and cooldown requirements still apply.
 
-Player 1 uses the normal game controls. Host selection takes priority. If the host selects Player 2's companion, the guest switches to another eligible companion or waits. Select the hero alone to free the other party members. Only the host manages dialogue, inventory, saves, party changes, pauses and travel. A guest cannot create a character, select the hero or issue arbitrary commands. Guest controls currently require a mouse and keyboard.
+**Character changes.** Player 2 can equip and unequip items, change quickbar slots and use the level-up screen on their selected character. The host checks these changes and sends an updated checkpoint. The guest may see a loading screen and need to reopen the menu. The backpack is shared. Check the update before making another change.
+
+**Current limits.** Player 2 uses a mouse and keyboard and controls one person at a time. Opening local screens stops movement and combat input for that player. The host handles dialogue choices, party composition, crafting, travel, saving and loading. Use Player 1 for loot and merchant screens, gifts, item destruction and repairs. Starting an interaction from Player 2 does not transfer control of a shared screen. Quitting the guest leaves the host running.
 
 ## What syncs
 
@@ -67,9 +73,9 @@ Area changes request a fresh checkpoint from the host. **Ctrl+Shift+F11** on the
 
 ## Troubleshooting
 
-- **Cannot switch.** Focus the Player 2 window and close its menus. Have Player 1 resume play and select only the hero. Press **Tab** to cycle or choose the desired companion's portrait or F-key. The hero, anyone selected by Player 1 and incapacitated companions cannot be taken over.
-- **No enemy detected within 25 m.** This is the companion's detection range on the host. Approach a living hostile and press **T**. Use **R** for an offensive ability or select an individual slot to use a self-targeted ability. Passive talents, items, ally-only targets and spells that require aiming at the ground are unavailable to the guest.
-- **No companion available.** Select just the hero on Player 1. Leave dialogue and resume play. The guest needs an active, living, controllable party member in the same area.
+- **Cannot switch or no available character.** Focus the Player 2 window, close local screens and cancel any targeting cursor. Have Player 1 select just one character. Choose another active, living, controllable member in the same area.
+- **Space attacks or shows an enemy message.** Close both games and launch both from the updated folder. Older builds assigned an attack to Space. The updated build uses Space for tactical pause. During menus, dialogue, loading and cutscenes, wait for normal play to resume.
+
 - **No saves.** Check `Documents\BioWare\Dragon Age\Characters\<character>\Saves\<slot>` for a PC .das file under 64 MiB. The host lists saves newest first.
 - **Game files missing.** Set `$env:PARAGON_GAME = 'E:\Games\Dragon Age Origins'` in PowerShell, replacing the example with your installation folder, then start the launcher in that shell.
 - **Connection failed.** Check that both Tailscale clients are connected and the host appears in the guest's peer list. Confirm private-network access to TCP 39772 and paste the full current invite. Only one guest can occupy the seat. The local test requires no network setup.

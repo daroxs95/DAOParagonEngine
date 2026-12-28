@@ -297,6 +297,37 @@ fn cool_down(w: &mut World, who: u32) {
         .running(ORDER_ABILITY, "", 5.0, 4.0);
 }
 
+#[test]
+fn second_players_order_and_pick_use_their_own_caster_without_changing_selection() {
+    use crate::gui::explore_targeting::{CursorPick, perform_ability_on_target_for_caster};
+
+    let (mut w, hero, caster) = with_controlled();
+    set_hostile_byte(&mut w, hero, false);
+    set_hostile_byte(&mut w, caster, false);
+    let row = (TARGET_FRIENDLY, 1, 0);
+    assert!(begun(&order(&mut w, row, caster, false, Some(hero))));
+    let cast = |w: &mut World, target| {
+        let data = order_row(row.0, row.1, row.2, TALENT);
+        let mut f = crate::scripting::delivery::functions(w);
+        f.game.tables = &data;
+        handle_message_perform_ability_for_caster(&mut f.game, ORDER_ABILITY, caster, OBJECT_INVALID, false, target)
+    };
+    assert_eq!(used_on(&cast(&mut w, Some(hero))), Some(hero));
+    assert!(begun(&cast(&mut w, Some(caster))));
+    assert!(begun(&cast(&mut w, None)));
+    let pick = |mask, portrait, cursor| {
+        perform_ability_on_target_for_caster(&w, mask, AimShape::Creature, caster, 10.0, portrait, cursor, None)
+    };
+    assert_eq!(pick(TARGET_FRIENDLY, Some(hero), None), Some(CursorPick::Object(hero)));
+    assert_eq!(pick(TARGET_FRIENDLY, Some(caster), Some(hero)), None);
+    assert_eq!(pick(TARGET_SELF, None, Some(caster)), Some(CursorPick::Object(caster)));
+    assert_eq!(pick(TARGET_SELF, None, Some(hero)), None);
+    assert_eq!(crate::game::party::selection::controlled(w.party_state()), hero);
+    assert!(valid_target(&w, hero, TARGET_SELF));
+    cool_down(&mut w, caster);
+    assert!(matches!(cast(&mut w, Some(hero)), PerformAbility::Refused(_)));
+}
+
 /// 0x00711B86: TargetType 0 does nothing, CanUseAbility not asked (a cooled-down ability is not refused).
 #[test]
 fn perform_ability_message_0x00711b50_target_type_zero_does_nothing() {

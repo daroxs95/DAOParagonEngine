@@ -24,24 +24,33 @@ Only play with a trusted friend. The guest receives a copy of the selected
 save and any refreshed checkpoints. The host can save progress. Use a
 separate slot. Guest profiles are temporary.
 
+CONTROLS
+Either player can press Space to pause or resume a fight or exploration.
+No enemy is required. While paused, select a character and give orders.
+Player 1's Esc menu, conversations and cutscenes must finish before play
+can resume. Esc on Player 2 cancels aiming, goes back or opens a local menu.
+
 PLAYER 2
-WASD moves. Q/E or right-drag rotates. Scroll zooms. Tab cycles companions.
-F1 to F4 or a portrait click requests that party member. The hero and
-anyone Player 1 has selected are reserved. Switch during active play.
-T cycles detected enemies. Space attacks the selected or nearest enemy.
-R requests an offensive ability. 1 through 0 use individual quickbar slots.
-Self-targeted abilities can work outside combat. Offensive abilities need
-a living enemy detected within 25 m. Ally-only and ground aiming are limited.
+WASD moves. Q/E or right-drag rotates. Scroll zooms. Tab cycles characters.
+F1 to F4, a portrait or a party member in the world selects that character.
+You can take the hero when Player 1 selects someone else. Player 1 gets
+priority if both players try to control the same character.
+Right-click ground to move, a hostile to attack or an object to interact.
+Use 1 through 0, click the quickbar or choose an ability from the book.
+Aim at a character, portrait or point on the ground when prompted.
+Right-click or Esc cancels aiming. Alt requests self-targeting if allowed.
+T cycles nearby enemies. The slash key switches weapon sets.
 M opens the map, P talents or spells, K skills, C character record,
-I inventory and J journal. Esc goes back or opens the local menu.
-Browsing does not pause Player 1. Player 1 manages equipment and saves.
+I inventory and J journal. Equipment, leveling and quickbar changes can
+trigger a short reload for Player 2. Player 1 handles campaign decisions,
+crafting, travel, saving and loading.
 
 PLAYER 1
-Select just the hero to let Player 2 take an active companion.
+Select just one character so the others are free for Player 2.
 Ctrl+Shift+F11 refreshes the guest's view. Ctrl+Shift+F12 switches to solo.
 
-PAUSING AND EXITING
-Player 1 can pause both games with Esc. Resume to keep playing together.
+ENDING A SESSION
+
 Returning to the main menu ends co-op and leaves Player 1 at the title
 screen. Quitting to desktop closes Player 1. In either case Player 2 sees
 "Session ended" for four seconds and then closes automatically.

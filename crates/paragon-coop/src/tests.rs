@@ -38,7 +38,7 @@ fn controls_reject_unbounded_fields_and_injected_targets() {
         },
         Input {
             ability: true,
-            slot: Some(11),
+            slot: Some(QUICKSLOTS + 1),
             ..Input::default()
         },
         Input {
@@ -66,9 +66,305 @@ fn controls_reject_unbounded_fields_and_injected_targets() {
     ] {
         assert!(!input.valid());
     }
-    let mut value = serde_json::to_value(Input::default()).unwrap();
-    value["actor"] = 1.into();
-    assert!(serde_json::from_value::<Input>(value).is_err());
+    for field in ["actor", "modes", "cooldowns", "aim"] {
+        let mut value = serde_json::to_value(Input::default()).unwrap();
+        value[field] = 1.into();
+        assert!(serde_json::from_value::<Input>(value).is_err());
+    }
+}
+
+#[test]
+fn tactical_pause_requests_are_independent_one_shot_states() {
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    let request = |state| Input {
+        pause: Some(state),
+        caster: Some(4),
+        ..Input::default()
+    };
+    keys.accept(request(true), now);
+    keys.accept(Input::default(), now);
+    let pause = keys.poll(now);
+    assert_eq!((pause.pause, pause.caster), (Some(true), Some(4)));
+    assert!(keys.poll(now).pause.is_none());
+    keys.accept(request(true), now);
+    keys.accept(request(false), now);
+    keys.accept(
+        Input {
+            ability: true,
+            caster: Some(4),
+            slot: Some(6),
+            ..Input::default()
+        },
+        now,
+    );
+    let sent = keys.poll(now);
+    assert!(sent.pause == Some(false) && sent.slot == Some(6));
+    assert!(keys.poll(now).pause.is_none());
+    keys.accept(request(true), now);
+    keys.accept(
+        Input {
+            caster: Some(5),
+            attack: true,
+            ..Input::default()
+        },
+        now,
+    );
+    let other = keys.poll(now);
+    assert!(other.attack && other.caster == Some(5) && other.pause.is_none());
+    keys.accept(request(true), now);
+    keys.accept(Input::default(), now + STALE);
+    assert!(keys.poll(now + STALE).pause.is_none());
+}
+
+#[test]
+fn gear_and_world_clicks_are_bound_to_the_acting_party_member() {
+    let gear = GearAction::Equip {
+        item: 17,
+        marker: 91,
+        slot: u8::MAX,
+    };
+    let equip = Input {
+        caster: Some(22),
+        gear: Some(gear),
+        ..Input::default()
+    };
+    let click = Input {
+        caster: Some(10),
+        interact: Some(81),
+        ..Input::default()
+    };
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    for request in [click, equip] {
+        assert!(request.valid());
+        assert!(
+            !Input {
+                caster: None,
+                ..request
+            }
+            .valid()
+        );
+        assert!(
+            !Input {
+                attack: true,
+                ..request
+            }
+            .valid()
+        );
+        keys.accept(request, now);
+        keys.accept(Input::default(), now);
+        let sent = keys.poll(now);
+        assert_eq!(sent.caster, request.caster);
+        assert_eq!(sent.gear, request.gear);
+        assert_eq!(sent.interact, request.interact);
+        let idle = keys.poll(now);
+        assert!(idle.gear.is_none() && idle.interact.is_none() && idle.caster.is_none());
+        keys.accept(request, now);
+        let late = keys.poll(now + STALE);
+        assert!(late.gear.is_none() && late.interact.is_none());
+    }
+    assert!(
+        !Input {
+            gear: Some(gear),
+            ..click
+        }
+        .valid()
+    );
+    assert!(
+        !Input {
+            interact: Some(0),
+            ..click
+        }
+        .valid()
+    );
+}
+
+#[test]
+fn ground_clicks_expire_and_apply_once_to_the_expected_actor() {
+    let order = Input {
+        caster: Some(19),
+        walk: Some([31.2, -15., 0.]),
+        pause: Some(true),
+        ..Input::default()
+    };
+    assert!(order.valid());
+    for bad in [f32::NAN, f32::INFINITY, -1_000_001.] {
+        assert!(
+            !Input {
+                walk: Some([1., bad, 2.]),
+                ..order
+            }
+            .valid()
+        );
+    }
+    assert!(!Input { caster: None, ..order }.valid());
+    assert!(
+        !Input {
+            interact: Some(7),
+            ..order
+        }
+        .valid()
+    );
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    keys.accept(
+        Input {
+            caster: Some(12),
+            interact: Some(3),
+            ..Input::default()
+        },
+        now,
+    );
+    keys.accept(order, now);
+    keys.accept(Input::default(), now);
+    let queued = keys.poll(now);
+    assert!(queued.valid() && queued.pause == Some(true) && queued.interact.is_none());
+    assert_eq!((queued.walk, queued.caster), (order.walk, order.caster));
+    assert!(keys.poll(now).walk.is_none());
+    keys.accept(order, now);
+    assert!(keys.poll(now + STALE).walk.is_none());
+}
+
+#[test]
+fn character_requests_bound_items_slots_and_spending() {
+    let plan = |points, ability, specialization| GearAction::LevelUp {
+        attributes: [points; 6],
+        abilities: [ability; 16],
+        specialization,
+    };
+    let slot = |slot, ability, item| GearAction::Quickslot { slot, ability, item };
+    let equip = |item, marker, slot| GearAction::Equip { item, marker, slot };
+    let item = Some((1, u64::MAX));
+    for valid in [
+        GearAction::SwapWeapons,
+        GearAction::AutoLevelUp,
+        GearAction::SetAutoLevel { enabled: false },
+        GearAction::SetAutoLevel { enabled: true },
+        GearAction::Unequip { item: 10, marker: 55 },
+        plan(100, 0, MAX_TALENT_ID),
+        equip(2, 1, 19),
+        slot(0, 0, None),
+        slot(QUICKSLOTS - 1, MAX_TALENT_ID, item),
+    ] {
+        assert!(valid.valid());
+    }
+    for invalid in [
+        plan(101, 2, 1),
+        plan(0, -1, 1),
+        plan(0, 1, MAX_TALENT_ID + 1),
+        equip(0, 1, 0),
+        equip(1, 0, 255),
+        equip(1, 1, 20),
+        slot(QUICKSLOTS, 1, item),
+        slot(0, 0, item),
+        slot(0, 1, Some((u32::MAX, 1))),
+        slot(0, 1, Some((1, 0))),
+    ] {
+        assert!(!invalid.valid());
+    }
+}
+
+#[test]
+fn typed_picks_and_direct_attacks_require_valid_bounds() {
+    let caster = Some(8);
+    let pick = Input {
+        caster,
+        pick: Some((1, AimPick::Object(7))),
+        ..Input::default()
+    };
+    assert!(pick.valid());
+    for bad in [
+        (0, AimPick::Cancel),
+        (1, AimPick::Object(0)),
+        (1, AimPick::Object(u32::MAX)),
+        (1, AimPick::Point([f32::NAN, 1., 2.])),
+        (1, AimPick::Point([1., f32::INFINITY, 2.])),
+        (1, AimPick::Point([1., 2., -1_000_001.])),
+    ] {
+        assert!(
+            !Input {
+                pick: Some(bad),
+                ..pick
+            }
+            .valid()
+        );
+    }
+    for invalid in [
+        Input { attack: true, ..pick },
+        Input { ability: true, ..pick },
+        Input {
+            force_self: true,
+            ..pick
+        },
+        Input {
+            caster: Some(0),
+            ..pick
+        },
+        Input {
+            attack_target: Some(7),
+            ..pick
+        },
+        Input {
+            attack: true,
+            attack_target: Some(u32::MAX),
+            ..Input::default()
+        },
+    ] {
+        assert!(!invalid.valid());
+    }
+}
+
+#[test]
+fn an_action_keeps_its_own_caster_and_target_exactly_once() {
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    let cast = Input {
+        caster: Some(8),
+        ability: true,
+        slot: Some(QUICKSLOTS),
+        force_self: true,
+        ..Input::default()
+    };
+    let attack = Input {
+        caster: Some(7),
+        attack: true,
+        attack_target: Some(31),
+        ..Input::default()
+    };
+    keys.accept(attack, now);
+    keys.accept(cast, now);
+    keys.accept(Input::default(), now);
+    let sent = keys.poll(now);
+    assert!(sent.valid() && sent.ability && sent.force_self && !sent.attack && sent.attack_target.is_none());
+    assert_eq!((sent.caster, sent.slot), (cast.caster, cast.slot));
+    let idle = keys.poll(now);
+    assert!(idle.caster.is_none() && !idle.force_self && idle.slot.is_none());
+    for target in [AimPick::Cancel, AimPick::Object(8), AimPick::Point([0., -3.2, 55.])] {
+        let pick = Input {
+            caster: Some(8),
+            pick: Some((23, target)),
+            ..Input::default()
+        };
+        keys.accept(cast, now);
+        keys.accept(pick, now);
+        keys.accept(Input::default(), now);
+        let sent = keys.poll(now);
+        assert!(sent.valid() && !sent.ability && !sent.force_self && sent.slot.is_none());
+        assert_eq!((sent.caster, sent.pick), (pick.caster, pick.pick));
+        let idle = keys.poll(now);
+        assert!(idle.pick.is_none() && idle.caster.is_none());
+        keys.accept(pick, now);
+        keys.accept(attack, now);
+        let sent = keys.poll(now);
+        assert!(sent.valid() && sent.attack && sent.pick.is_none());
+        assert_eq!((sent.caster, sent.attack_target), (attack.caster, attack.attack_target));
+        assert!(keys.poll(now).attack_target.is_none());
+        keys.accept(pick, now);
+        keys.accept(Input::default(), now + STALE);
+        let expired = keys.poll(now + STALE);
+        assert!(expired.pick.is_none() && expired.caster.is_none());
+    }
 }
 
 #[test]

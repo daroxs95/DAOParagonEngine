@@ -1534,7 +1534,7 @@ fn drive_movies(
             {
                 // The same rollover marker used in quickbar::Hover. No movie click or
                 // script callback is dispatched on the guest.
-                *slot = (1..=10u8).find(|n| {
+                *slot = (1..=paragon_core::gui::quickbar::QUICKSLOTS as u8).find(|n| {
                     let path =
                         format!("Quickbar.cm_mcQuickbar.QuickbarSlots_mc.Slot{n}_mc.m_CurrentAbility.m_ShowIntervalID");
                     matches!(gui.get_variable(&path), ExternalValue::Number(id) if id != 0.0)

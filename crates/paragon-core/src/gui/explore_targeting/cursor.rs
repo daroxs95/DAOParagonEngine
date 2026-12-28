@@ -1,4 +1,4 @@
-use super::ability::{AimShape, valid_target};
+use super::ability::{AimShape, valid_target, valid_target_for};
 use crate::{math::Vec3, world::World};
 
 /// What the cursor's pick answered, as the aim's cursor reads it: the cursor object (+0xCC), which has no record, or
@@ -98,10 +98,49 @@ pub fn perform_ability_on_target_under_cursor_message(
     cursor: Option<u32>,
     point: Option<Vec3>,
 ) -> Option<CursorPick> {
+    pick_target(w, target_type, shape, caster, reach, portrait, cursor, point, None)
+}
+
+/// Resolve a cursor or portrait pick for a player who controls `caster` independently
+/// of the primary selection. Ground picks must already have passed the input context.
+pub fn perform_ability_on_target_for_caster(
+    w: &World,
+    target_type: i32,
+    shape: AimShape,
+    caster: u32,
+    reach: f32,
+    portrait: Option<u32>,
+    cursor: Option<u32>,
+    point: Option<Vec3>,
+) -> Option<CursorPick> {
+    pick_target(
+        w,
+        target_type,
+        shape,
+        caster,
+        reach,
+        portrait,
+        cursor,
+        point,
+        Some(caster),
+    )
+}
+
+fn pick_target(
+    w: &World,
+    target_type: i32,
+    shape: AimShape,
+    caster: u32,
+    reach: f32,
+    portrait: Option<u32>,
+    cursor: Option<u32>,
+    point: Option<Vec3>,
+    controlled: Option<u32>,
+) -> Option<CursorPick> {
     if let Some(id) = portrait.filter(|id| w.get(*id).is_some()) {
-        return valid_target(w, id, target_type).then_some(CursorPick::Object(id));
+        return valid_target_for(w, id, target_type, controlled).then_some(CursorPick::Object(id));
     }
-    if let Some(id) = cursor.filter(|id| valid_target(w, *id, target_type)) {
+    if let Some(id) = cursor.filter(|id| valid_target_for(w, *id, target_type, controlled)) {
         return Some(CursorPick::Object(id));
     }
     let point = point?;

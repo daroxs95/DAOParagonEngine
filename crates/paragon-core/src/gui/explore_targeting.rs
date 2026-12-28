@@ -31,14 +31,14 @@ mod state;
 pub use ability::{
     AOE_TYPE_CIRCLE, AOE_TYPE_CONE, AimShape, Order, PerformAbility, TARGET_AREA_OF_EFFECT, TARGET_BODY,
     TARGET_FRIENDLY, TARGET_HOSTILE, TARGET_PARTY_HOSTILE, TARGET_PLACEABLE, TARGET_SELF, USE_TYPE_MODE,
-    ability_target_shape, handle_message_perform_ability_message, handle_message_perform_ability_message_gui,
-    on_caster, order_off_caster, perform_ability_handled_in, valid_target,
+    ability_target_shape, handle_message_perform_ability_for_caster, handle_message_perform_ability_message,
+    handle_message_perform_ability_message_gui, on_caster, order_off_caster, perform_ability_handled_in, valid_target,
 };
 pub use area::{AIM_QUERY_MARGIN, AimPlacement, AimedArea, mark_aimed_area, update_aim};
 pub use auto_level::auto_level_up_next;
 pub use cursor::{
     CursorPick, Pointed, aim_cursor_name, aim_good, aim_record_valid, perform_ability_on_player_message,
-    perform_ability_on_target_under_cursor_message,
+    perform_ability_on_target_for_caster, perform_ability_on_target_under_cursor_message,
 };
 pub use script::ScriptTarget;
 pub use state::{CancelledAim, check_targeting, end_targeting, handle_message_cancel_ability_targeting_message};

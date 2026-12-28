@@ -5,7 +5,7 @@ pub mod launch;
 mod snapshot;
 mod transport;
 
-pub use snapshot::{Snapshot, Unit};
+pub use snapshot::{Prop, Snapshot, Unit};
 pub use transport::{Client, GuestUpdate, Host};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub const SAVE_NAME: &str = "Companion/Slot_1";
 pub const SAVE_PATH: &str = "Characters/Companion/Saves/Slot_1/savegame.das";
 /// Includes the six-digit DLC talent IDs. The host also checks the companion's learned list.
 pub const MAX_TALENT_ID: i32 = 999_999;
+/// Matches paragon_core::gui::quickbar::QUICKSLOTS. Mouse clicks reach the whole bar.
+pub const QUICKSLOTS: u8 = 50;
 
 pub fn private_address(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
@@ -68,6 +70,87 @@ impl Invite {
     }
 }
 
+/// A click on a host-issued aim. The host still checks the companion, target and location.
+#[derive(Debug, Copy, Clone, PartialEq, Deserialize, Serialize)]
+pub enum AimPick {
+    Object(u32),
+    Point([f32; 3]),
+    Cancel,
+}
+
+fn object_id(id: u32) -> bool {
+    id != 0 && id != u32::MAX
+}
+
+impl AimPick {
+    fn valid(self) -> bool {
+        match self {
+            Self::Object(id) => object_id(id),
+            Self::Point(point) => point.iter().all(|n| n.abs() <= 1_000_000.0),
+            Self::Cancel => true,
+        }
+    }
+}
+
+/// Character operations on the assigned actor. Item references include a marker
+/// to reject stale IDs after changing saves or equipment. The host checks ownership.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub enum GearAction {
+    Equip {
+        item: u32,
+        marker: u64,
+        slot: u8,
+    },
+    Unequip {
+        item: u32,
+        marker: u64,
+    },
+    SwapWeapons,
+    AutoLevelUp,
+    SetAutoLevel {
+        enabled: bool,
+    },
+    LevelUp {
+        attributes: [u8; 6],
+        abilities: [i32; 16],
+        specialization: i32,
+    },
+    /// Unlike numbered shortcuts, quickbar edits use the game's zero-based slots.
+    Quickslot {
+        slot: u8,
+        ability: i32,
+        item: Option<(u32, u64)>,
+    },
+}
+
+impl GearAction {
+    fn valid(self) -> bool {
+        let valid_item = |(item, marker)| object_id(item) && marker != 0;
+        match self {
+            Self::Equip { item, marker, slot } => valid_item((item, marker)) && (slot < 20 || slot == u8::MAX),
+            Self::Unequip { item, marker } => valid_item((item, marker)),
+            Self::SwapWeapons | Self::AutoLevelUp | Self::SetAutoLevel { .. } => true,
+            Self::LevelUp {
+                attributes,
+                abilities,
+                specialization,
+            } => {
+                attributes.iter().all(|&n| n <= 100)
+                    && abilities
+                        .iter()
+                        .chain([&specialization])
+                        .all(|id| (0..=MAX_TALENT_ID).contains(id))
+            }
+            Self::Quickslot { slot, ability, item } => {
+                slot < QUICKSLOTS
+                    && (0..=MAX_TALENT_ID).contains(&ability)
+                    && item.is_none_or(|reference| ability != 0 && valid_item(reference))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -76,15 +159,29 @@ pub struct Input {
     pub y: f32,
     pub yaw: f32,
     pub zoom: f32,
+    /// Desired tactical pause state on a Space press. Never a repeated toggle.
+    pub pause: Option<bool>,
     pub attack: bool,
+    /// Host ID under the cursor for a direct attack.
+    pub attack_target: Option<u32>,
+    /// Host ID of the clicked world object.
+    pub interact: Option<u32>,
+    /// One right-click on the ground, interpreted as a destination by the host.
+    pub walk: Option<[f32; 3]>,
+    pub gear: Option<GearAction>,
     pub next: bool,
     /// One-based party-bar slot (F1 to F4), never an object ID.
     pub companion: Option<u8>,
     pub cycle_enemy: bool,
+    /// Expected host companion at input time. Never authorizes taking a seat.
+    pub caster: Option<u32>,
     pub ability: bool,
+    pub force_self: bool,
     pub slot: Option<u8>,
-    /// A spell or talent from the book, never a command, caster, item or target.
+    /// A spell or talent from the book.
     pub talent: Option<i32>,
+    /// Echo the particular aim the host advertised so stale clicks cannot finish a later cast.
+    pub pick: Option<(u32, AimPick)>,
 }
 
 impl Default for Input {
@@ -95,25 +192,53 @@ impl Default for Input {
             y: 0.,
             yaw: 0.,
             zoom: 7.,
+            pause: None,
             attack: false,
+            attack_target: None,
+            interact: None,
+            walk: None,
+            gear: None,
             next: false,
             companion: None,
             cycle_enemy: false,
+            caster: None,
             ability: false,
+            force_self: false,
             slot: None,
             talent: None,
+            pick: None,
         }
     }
 }
 
 impl Input {
     fn valid(self) -> bool {
+        let actions = [
+            self.ability,
+            self.attack,
+            self.pick.is_some(),
+            self.interact.is_some(),
+            self.walk.is_some(),
+            self.gear.is_some(),
+        ];
         self.x.abs() <= 1.
             && self.y.abs() <= 1.
             && self.yaw.abs() <= 1000.
             && (3.0..=14.0).contains(&self.zoom)
             && self.companion.is_none_or(|s| !self.next && (1..=4).contains(&s))
-            && self.slot.is_none_or(|s| self.ability && (1..=10).contains(&s))
+            && self.caster.is_none_or(object_id)
+            && self.attack_target.is_none_or(|id| self.attack && object_id(id))
+            && actions.into_iter().filter(|&active| active).count() <= 1
+            && self.interact.is_none_or(|id| self.caster.is_some() && object_id(id))
+            && self
+                .walk
+                .is_none_or(|point| self.caster.is_some() && AimPick::Point(point).valid())
+            && self.gear.is_none_or(|action| self.caster.is_some() && action.valid())
+            && (!self.force_self || self.ability)
+            && self
+                .pick
+                .is_none_or(|(generation, pick)| generation != 0 && pick.valid())
+            && self.slot.is_none_or(|s| self.ability && (1..=QUICKSLOTS).contains(&s))
             && self
                 .talent
                 .is_none_or(|id| self.ability && self.slot.is_none() && (1..=MAX_TALENT_ID).contains(&id))
@@ -135,40 +260,62 @@ const STALE: Duration = Duration::from_millis(450);
 #[derive(Default)]
 struct Controls {
     axes: Option<(Input, Instant)>,
+    pause: Option<(Instant, bool, Option<u32>)>,
     switch: Option<(Instant, Option<u8>)>,
     cycle_enemy: Option<Instant>,
-    attack: Option<Instant>,
-    ability: Option<(Instant, Option<u8>, Option<i32>)>,
+    // Keep an action and its caster, modifiers and target together across neutral frames.
+    action: Option<(Instant, Input)>,
 }
 
 impl Controls {
     fn accept(&mut self, input: Input, now: Instant) {
         self.axes = Some((input, now));
+        if let Some(desired) = input.pause {
+            self.pause = Some((now, desired, input.caster));
+        }
         if input.next || input.companion.is_some() {
             self.switch = Some((now, input.companion));
         }
         if input.cycle_enemy {
             self.cycle_enemy = Some(now);
         }
-        if input.attack {
-            self.attack = Some(now);
-        }
-        if input.ability {
-            self.ability = Some((now, input.slot, input.talent));
+        if input.attack
+            || input.ability
+            || input.pick.is_some()
+            || input.gear.is_some()
+            || input.interact.is_some()
+            || input.walk.is_some()
+        {
+            self.action = Some((now, input));
         }
     }
     fn poll(&mut self, now: Instant) -> Input {
         let fresh = |at: Instant| now.saturating_duration_since(at) < STALE;
         let mut input = self.axes.filter(|(_, t)| fresh(*t)).map(|(i, _)| i).unwrap_or_default();
+        let pause = self.pause.take().filter(|(at, ..)| fresh(*at));
         let switch = self.switch.take().filter(|(at, _)| fresh(*at));
         input.next = matches!(switch, Some((_, None)));
         input.companion = switch.and_then(|(_, slot)| slot);
         input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
-        input.attack = self.attack.take().is_some_and(fresh);
-        let ability = self.ability.take().filter(|(at, ..)| fresh(*at));
-        input.ability = ability.is_some();
-        input.slot = ability.and_then(|(_, slot, _)| slot);
-        input.talent = ability.and_then(|(_, _, talent)| talent);
+        let pending = self.action.take().filter(|(at, _)| fresh(*at));
+        let action = pending.map(|(_, i)| i).unwrap_or_default();
+        input.caster = pending.map_or_else(|| pause.and_then(|(_, _, id)| id), |(_, i)| i.caster);
+        // Never relabel a pause request as belonging to a different character.
+        input.pause = pause.and_then(|(_, state, id)| (id == input.caster).then_some(state));
+        input.pick = action.pick;
+        // Simultaneous local presses resolve to one action before serialization.
+        input.gear = action.gear.filter(|_| input.pick.is_none());
+        input.ability = action.ability && input.pick.is_none() && input.gear.is_none();
+        input.force_self = input.ability && action.force_self;
+        input.slot = action.slot.filter(|_| input.ability);
+        input.talent = action.talent.filter(|_| input.ability);
+        let world_click = !input.ability && input.pick.is_none() && input.gear.is_none();
+        input.interact = action.interact.filter(|_| world_click);
+        input.attack = action.attack && world_click && input.interact.is_none();
+        input.walk = action
+            .walk
+            .filter(|_| world_click && input.interact.is_none() && !input.attack);
+        input.attack_target = action.attack_target.filter(|_| input.attack);
         input
     }
 }

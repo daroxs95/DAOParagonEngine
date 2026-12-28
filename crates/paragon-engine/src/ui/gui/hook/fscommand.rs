@@ -289,8 +289,18 @@ impl Hook {
                 // Creature attributes belong to the lent world. Even without a current
                 // creature, never cache them under a path shared by every selection.
                 if path == "GUI.SelectedChar.Stats.AutoLevelUp" {
-                    self.lend
-                        .with(|lent| self.tree.lock().set_auto_level(&mut lent.world, &value));
+                    self.lend.with(|lent| {
+                        #[cfg(feature = "coop")]
+                        if lent
+                            .world
+                            .ecs()
+                            .contains_resource::<crate::coop::controls::GuestControls>()
+                        {
+                            crate::coop::leveling::set_auto_level(&mut lent.world, &self.tree, &value);
+                            return;
+                        }
+                        self.tree.lock().set_auto_level(&mut lent.world, &value);
+                    });
                     return None;
                 }
                 if let Some(rest) = path
