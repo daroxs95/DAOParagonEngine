@@ -118,6 +118,25 @@ struct Hosting {
     trace: Trace,
 }
 
+impl Hosting {
+    fn new(host: Host) -> Self {
+        Self {
+            host,
+            room: None,
+            preferred: [None; 4],
+            connection: None,
+            last: None,
+            area: None,
+            generation: None,
+            initial: true,
+            held: false,
+            refresh_after: None,
+            equipment: None,
+            trace: Trace::new(),
+        }
+    }
+}
+
 #[derive(Resource)]
 struct Joining {
     client: Client,
@@ -145,22 +164,12 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
     #[cfg(feature = "gui")]
     menu_test::install(app, &mode);
     match mode {
-        Mode::Solo => (),
+        Mode::Solo => {
+            #[cfg(feature = "gui")]
+            app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
+        }
         Mode::Host(host) => {
-            app.insert_resource(Hosting {
-                host,
-                room: None,
-                preferred: [None; 4],
-                connection: None,
-                last: None,
-                area: None,
-                generation: None,
-                initial: true,
-                held: false,
-                refresh_after: None,
-                equipment: None,
-                trace: Trace::new(),
-            });
+            app.insert_resource(Hosting::new(host));
             app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
         }
         Mode::Guest(client, epoch) => {
@@ -266,6 +275,8 @@ fn end_host(world: &mut World, session: &Hosting, message: &str) {
 }
 
 fn host_frame(world: &mut World) {
+    #[cfg(feature = "gui")]
+    title::finish_opening(world);
     let Some(mut session) = world.remove_resource::<Hosting>() else {
         return;
     };
@@ -289,10 +300,11 @@ fn host_frame(world: &mut World) {
         end_host(world, &session, "Closed by host");
         return;
     }
+    if session.room.as_ref().is_some_and(|room| room.closed()) {
+        end_host(world, &session, "Lobby closed");
+        return;
+    }
     if in_play(world) {
-        if session.room.is_none() && std::env::var_os("PARAGON_LOBBY_CHANNEL").is_some() {
-            session.room = paragon_coop::launch::lobby::Room::from_launcher();
-        }
         let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
         // An unrelated user-selected save must never silently become part of this session.
         if session

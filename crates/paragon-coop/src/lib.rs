@@ -6,7 +6,7 @@ mod snapshot;
 mod transport;
 
 pub use snapshot::{Prop, Snapshot, Unit};
-pub use transport::{Client, GuestUpdate, Host};
+pub use transport::{Client, GuestUpdate, Host, LobbyReservation};
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

@@ -306,13 +306,9 @@ fn wait_for_game(child: &mut Child, endpoint: SocketAddr) -> io::Result<()> {
 
 pub fn host() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(feature = "internet")]
-    if let [mode, index, fingerprint] = args.as_slice()
-        && mode == "--lobby"
-    {
-        return lobby::host_command(index, fingerprint);
-    }
     let (pair, local, preset) = match args.as_slice() {
+        #[cfg(feature = "internet")]
+        [flag] if flag == "--host-in-place" => return lobby::host_command(),
         [] => (false, cfg!(feature = "internet"), None),
         [flag] if flag == "--tailscale" => (false, false, None),
         [flag] if flag == "--local" => (false, true, None),
@@ -418,7 +414,7 @@ pub fn finish(result: io::Result<()>) -> ExitCode {
             eprintln!("{e}");
             let lobby = matches!(
                 std::env::args().nth(1).as_deref(),
-                Some("--request" | "--lobbies" | "--lobby")
+                Some("--request" | "--lobbies" | "--lobby" | "--host-in-place")
             );
             if !lobby && io::stdin().is_terminal() {
                 let _ = ask("Press Enter to close. ");

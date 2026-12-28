@@ -112,7 +112,7 @@ impl LoadTracker {
             .is_some_and(|r| matches!(r.outcome, LoadOutcome::Queued | LoadOutcome::InProgress))
     }
 
-    #[cfg(any(feature = "remote", test))]
+    #[cfg(any(feature = "remote", feature = "coop", test))]
     pub fn latest(&self) -> Option<&LoadRecord> {
         self.current.as_ref().or(self.last.as_ref())
     }
@@ -337,6 +337,16 @@ pub(crate) fn report_unreadable_save(world: &mut World) {
 /// still-open Load screen without throwing the player back to the main menu.
 #[cfg(feature = "gui")]
 pub(crate) fn dispatch_load(world: &mut World, name: String, retry: bool) {
+    let _request = dispatch_load_tracked(world, name, retry);
+    #[cfg(feature = "coop")]
+    if retry && let Some(id) = _request {
+        crate::coop::title::resume_opening(world, id);
+    }
+}
+
+/// Return an ID only when this specific request passed normal save validation.
+#[cfg(feature = "gui")]
+pub(crate) fn dispatch_load_tracked(world: &mut World, name: String, retry: bool) -> Option<u64> {
     if !retry && let Some(mut interface) = world.get_resource_mut::<Interface>() {
         interface.add_in_load.clear();
     }
@@ -349,7 +359,7 @@ pub(crate) fn dispatch_load(world: &mut World, name: String, retry: bool) {
             Err(e) => {
                 report_unreadable_save(world);
                 error!("save screen: loading {name}: {e}");
-                return;
+                return None;
             }
         };
         if let Err(e) = validate_header_in_world(
@@ -360,36 +370,41 @@ pub(crate) fn dispatch_load(world: &mut World, name: String, retry: bool) {
             false,
         ) {
             error!("save screen: loading {name}: {e}");
-            return;
+            return None;
         }
         crate::ui::saves::close_screens(world);
         // Defer full `.das` parsing into `ActiveLoad` (`LoadStep::OpenSave`) on `ComputeTaskPool` so the
         // loading screen opens immediately without stalling the main thread.
-        queue_load_by_name(world, name.clone());
+        let id = queue_load_by_name(world, name.clone());
         info!(
             "save screen: {} async load for {name}",
             if retry { "retrying" } else { "queued" }
         );
+        Some(id)
     } else {
         // `LoadGameFromSlot` (0x005DA500): a save that cannot be read shows the box (strref 0x5B697) over the
         // still-open Load screen and nothing is loaded; a module that fails to load asks for its own box
         // (`LoadModule` 0x005D95C0, `load_opened`). Only a validated load closes the screens via `into_game`.
         let loaded = match super::open_in(world, &name) {
-            Ok(loaded) => load_opened(world, loaded),
+            Ok(loaded) => load_opened_tracked(world, loaded),
             Err(e) => {
                 report_unreadable_save(world);
                 Err(e)
             }
         };
         match loaded {
-            Ok(area) => {
+            Ok((id, area)) => {
                 crate::ui::saves::into_game(world);
                 // No SetMode(0) here: the handler's call at 0x006D1FDB is behind `TEST AL, AL` / `JZ` (0x006D1FD3) on
                 // `LoadGameFromSlot`'s answer, and that function answers 0 on every path (`XOR AL, AL` at 0x005DA784,
                 // its one exit): the proxy's mode and save list are left to the screen's close (`GUISaveLoad::Close`).
                 info!("loaded {name} at {area}");
+                Some(id)
             }
-            Err(e) => error!("save screen: loading {name}: {e}"),
+            Err(e) => {
+                error!("save screen: loading {name}: {e}");
+                None
+            }
         }
     }
 }

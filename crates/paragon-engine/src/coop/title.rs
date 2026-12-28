@@ -100,7 +100,14 @@ pub(crate) fn patch(movie: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-use paragon_coop::launch::lobby::{Campaign, campaigns, room_name};
+use crate::save::savegame::{
+    LoadedGame,
+    loading::{LoadOutcome, LoadTracker, dispatch_load_tracked},
+};
+use paragon_coop::{
+    LobbyReservation,
+    launch::lobby::{Campaign, Room, campaigns, room_name, selected_campaign},
+};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Stdio};
 use std::sync::{Mutex, mpsc};
@@ -128,6 +135,7 @@ enum Task {
 
 struct Helper {
     task: Task,
+    reservation: Option<LobbyReservation>,
     child: Child,
     lines: Mutex<mpsc::Receiver<String>>,
     started: Instant,
@@ -143,6 +151,13 @@ impl Helper {
         let executable = std::env::current_exe()?.with_file_name(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
         let mut command = Command::new(executable);
         paragon_coop::launch::prepare_title_launcher(&mut command);
+        let reservation = if task == Task::Host {
+            let reservation = LobbyReservation::reserve()?;
+            command.env("PARAGON_COOP_HOST", reservation.code());
+            Some(reservation)
+        } else {
+            None
+        };
         command
             .args(args)
             .stdin(Stdio::null())
@@ -171,6 +186,7 @@ impl Helper {
         });
         Ok(Self {
             task,
+            reservation,
             child,
             lines: Mutex::new(rx),
             started: Instant::now(),
@@ -184,6 +200,94 @@ impl Drop for Helper {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+// The title movie stops ticking during a normal load. Keep the helper and the
+// reserved game port alive until that exact load finishes or is superseded.
+#[derive(Resource)]
+struct Opening {
+    // None only while the normal load dialog awaits an add-in decision.
+    request: Option<u64>,
+    name: String,
+    channel: String,
+    helper: Helper,
+}
+
+fn awaiting_add_ins(world: &World, name: &str) -> bool {
+    world
+        .get_resource::<paragon_core::gui::Interface>()
+        .is_some_and(|ui| ui.add_in_load.pending_save.as_deref() == Some(name))
+}
+
+// Only an explicit retry from the native add-in dialog may resume this launch.
+// The dispatcher and the lobby must agree on both the request ID and slot.
+pub(crate) fn resume_opening(world: &mut World, id: u64) {
+    if let Some(opening) = world.get_resource::<Opening>()
+        && opening.request.is_none()
+        && matches!(load_outcome(world, id, &opening.name), Some(LoadOutcome::Queued))
+    {
+        world.resource_mut::<Opening>().request = Some(id);
+    }
+}
+
+fn load_outcome<'a>(world: &'a World, id: u64, name: &str) -> Option<&'a LoadOutcome> {
+    world
+        .get_resource::<LoadTracker>()?
+        .latest()
+        .filter(|r| r.request_id == id && r.save == name)
+        .map(|r| &r.outcome)
+}
+
+pub(super) fn finish_opening(world: &mut World) {
+    let Some(opening) = world.get_resource::<Opening>() else {
+        return;
+    };
+    let Some(id) = opening.request else {
+        if !awaiting_add_ins(world, &opening.name) {
+            world.remove_resource::<Opening>();
+        }
+        return;
+    };
+    match load_outcome(world, id, &opening.name) {
+        Some(LoadOutcome::Queued | LoadOutcome::InProgress) => return,
+        Some(LoadOutcome::Loaded) if !super::returned_to_menu(world) => {
+            if !super::in_play(world) {
+                return;
+            }
+        }
+        _ => {
+            world.remove_resource::<Opening>();
+            return;
+        }
+    }
+
+    if let Some(session) = world.remove_resource::<Opening>().and_then(|o| o.activate(world)) {
+        world.insert_resource(session);
+    } else {
+        super::caption(world, "Solo", "Could not open lobby");
+        eprintln!("Multiplayer: could not open lobby after loading");
+    }
+}
+
+impl Opening {
+    // Share precisely the bytes the native loader accepted. Never reopen the
+    // slot from disk, where another save may have replaced it in the meantime.
+    fn activate(mut self, world: &World) -> Option<super::Hosting> {
+        let raw = world
+            .get_resource::<LoadedGame>()
+            .filter(|g| g.name == self.name)?
+            .raw
+            .as_ref()?;
+        if self.helper.child.try_wait().ok()?.is_some() {
+            return None;
+        }
+        let host = self.helper.reservation.take()?.start(raw.bytes.to_vec()).ok()?;
+        let mut session = super::Hosting::new(host);
+        session.room = Some(Room::connect(&self.channel)?);
+        // The helper now exits when the room closes, including on return to title.
+        self.helper.committed = true;
+        Some(session)
     }
 }
 
@@ -384,11 +488,13 @@ impl Menu {
                     self.leaving = true;
                 }
             }
+            Err(e) if task == Task::Host && e.kind() == io::ErrorKind::AddrInUse => self.error("Lobby already in use"),
             Err(_) => self.error("Check game files"),
         }
     }
 
     fn error(&mut self, text: &str) {
+        eprintln!("Multiplayer: {text}");
         self.helper = None;
         self.status = text.into();
         self.page = Page::Error;
@@ -406,7 +512,32 @@ impl Menu {
         }
     }
 
-    fn poll(&mut self) {
+    fn begin_host(&mut self, gui: &mut Gui, world: &mut World, channel: &str) {
+        let Ok(name) = selected_campaign(&self.saves[self.chosen]) else {
+            return self.error("Select save again");
+        };
+        if world.get_resource::<LoadTracker>().is_some_and(LoadTracker::is_pending) {
+            return self.error("Load in progress");
+        }
+        let request = dispatch_load_tracked(world, name.clone(), false);
+        if request.is_none() && !awaiting_add_ins(world, &name) {
+            return self.error("Cannot load save");
+        }
+        let Some(helper) = self.helper.take() else { return };
+        world.insert_resource(Opening {
+            request,
+            name,
+            channel: channel.to_owned(),
+            helper,
+        });
+        for path in self.visible.drain(..) {
+            gui.set_variable(&path, Val::Bool(true));
+        }
+        self.page = Page::Main;
+        self.render(gui);
+    }
+
+    fn poll(&mut self, gui: &mut Gui, world: &mut World) {
         while let Some(helper) = self.helper.as_mut() {
             let task = helper.task;
             let timeout = if task == Task::Search { 10 } else { 100 };
@@ -445,11 +576,19 @@ impl Menu {
                         self.status = format!("Request {number}");
                     }
                 }
-                (Task::Host, "OPENING") | (Task::Join, "APPROVED") => {
+                (Task::Host, line) => {
+                    if let Some(channel) = line.strip_prefix("CHANNEL ") {
+                        self.begin_host(gui, world, channel);
+                    } else {
+                        self.error("Check game files");
+                    }
+                    return;
+                }
+                (Task::Join, "APPROVED") => {
                     helper.committed = true;
                     self.status = "Loading game...".into();
                 }
-                (Task::Host | Task::Join, "READY") => {
+                (Task::Join, "READY") => {
                     helper.committed = true;
                     self.leaving = true;
                     return;
@@ -459,7 +598,7 @@ impl Menu {
         }
     }
 
-    fn press(&mut self, gui: &mut Gui, index: usize, screenshot: bool) {
+    fn press(&mut self, gui: &mut Gui, world: &World, index: usize, screenshot: bool) {
         if index == 9 {
             self.back(gui);
             return;
@@ -495,9 +634,17 @@ impl Menu {
                 self.offset = 0;
             }
             (Page::Saves | Page::Browse, 8) => self.refresh(),
-            (Page::ConfirmHost, 8) if !screenshot => {
-                let save = self.saves[self.chosen].clone();
-                self.start(Task::Host, &["--lobby", &save.index.to_string(), &save.fingerprint]);
+            (Page::ConfirmHost, 8) if !screenshot || test_host() => {
+                if std::env::var_os("PARAGON_COOP_SCRATCH").is_some() {
+                    return self.error("Exit test game first");
+                }
+                if world
+                    .get_resource::<paragon_plugin::ModRegistry>()
+                    .is_some_and(|mods| !mods.mods().is_empty())
+                {
+                    return self.error("Disable mods first");
+                }
+                self.start(Task::Host, &["--host-in-place"]);
             }
             (Page::ConfirmJoin, 8) if !screenshot => {
                 if let Some((_, id)) = self.selected.clone() {
@@ -550,6 +697,7 @@ impl Menu {
     pub(crate) fn update(&mut self, gui: &mut Gui, world: &mut World) {
         if self.leaving
             || world.contains_resource::<super::Hosting>()
+            || world.contains_resource::<Opening>()
             || gui.get_variable(&format!("{PANEL}._visible")) != Val::Bool(true)
         {
             return;
@@ -567,15 +715,21 @@ impl Menu {
         let screenshot = crate::settings::Settings::in_world(world).startup.screenshot.is_some();
         if screenshot && let Ok(test) = std::env::var("PARAGON_COOP_TEST_TITLE") {
             if self.simulated == 0
-                && matches!(test.as_str(), "1" | "browse" | "saves" | "filter")
+                && (matches!(test.as_str(), "1" | "browse" | "saves" | "filter") || test_host())
                 && matches!(gui.get_variable("StartMenu.ms_StartMenuButtons.QuitButton._alpha"), Val::Number(v) if v>=98.0)
             {
                 self.simulated = 1;
                 gui.invoke(primary, "SimulateButtonPush", &[]);
             } else if self.simulated == 1 && self.page == Page::Multiplayer && test != "1" {
                 self.simulated = 2;
-                let i = if test == "saves" { 6 } else { 7 };
+                let i = if test == "saves" || test_host() { 6 } else { 7 };
                 gui.invoke(&format!("{PANEL}.Lobby{i}"), "SimulateButtonPush", &[]);
+            } else if self.simulated == 2 && self.page == Page::Saves && test_host() {
+                self.simulated = 3;
+                gui.invoke(&format!("{PANEL}.Lobby2"), "SimulateButtonPush", &[]);
+            } else if self.simulated == 3 && self.page == Page::ConfirmHost && test_host() {
+                self.simulated = 4;
+                gui.invoke(&format!("{PANEL}.Lobby8"), "SimulateButtonPush", &[]);
             } else if self.simulated == 2 && self.page == Page::Browse && self.helper.is_none() {
                 self.simulated = 3;
                 if test == "filter"
@@ -591,7 +745,10 @@ impl Menu {
                 );
             }
         }
-        self.poll();
+        self.poll(gui, world);
+        if world.contains_resource::<Opening>() {
+            return;
+        }
         if self.leaving {
             world.write_message(AppExit::Success);
             return;
@@ -621,7 +778,7 @@ impl Menu {
             .and_then(|s| ROWS[1..].iter().position(|name| *name == s))
             && !self.rows()[index].is_empty()
         {
-            self.press(gui, index, screenshot);
+            self.press(gui, world, index, screenshot);
         }
         self.render(gui);
         if self.leaving {
@@ -630,9 +787,50 @@ impl Menu {
     }
 }
 
+// Screenshot automation must use an isolated profile with internet listing disabled.
+fn test_host() -> bool {
+    std::env::var("PARAGON_COOP_TEST_TITLE").as_deref() == Ok("host")
+        && std::env::var("PARAGON_LOBBY_DIRECTORY").is_ok_and(|s| s.trim().is_empty())
+        && std::env::var_os("PARAGON_DOCUMENTS").is_some()
+        && std::env::var_os("PARAGON_DOCUMENTS") == std::env::var_os("PARAGON_SAVES")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_matching_add_in_prompt_can_keep_an_unqueued_lobby_alive() {
+        let mut world = World::new();
+        let name = "Hero/Slot_1";
+        assert!(!awaiting_add_ins(&world, name));
+        world.init_resource::<paragon_core::gui::Interface>();
+        world
+            .resource_mut::<paragon_core::gui::Interface>()
+            .add_in_load
+            .pending_save = Some(name.into());
+        assert!(awaiting_add_ins(&world, name));
+        assert!(!awaiting_add_ins(&world, "Other/Slot_1"));
+        world.resource_mut::<paragon_core::gui::Interface>().add_in_load.clear();
+        assert!(!awaiting_add_ins(&world, name));
+    }
+    #[test]
+    fn only_the_confirmed_load_can_open_the_lobby() {
+        let mut world = World::new();
+        let name = "Hero/Slot_1";
+        world.init_resource::<LoadTracker>();
+        let id = world.resource_mut::<LoadTracker>().queue(name.into(), String::new());
+        assert_eq!(load_outcome(&world, id, name), Some(&LoadOutcome::Queued));
+        world.resource_mut::<LoadTracker>().take_pending();
+        assert_eq!(load_outcome(&world, id, name), Some(&LoadOutcome::InProgress));
+        world
+            .resource_mut::<LoadTracker>()
+            .finish(Some(id), LoadOutcome::Loaded);
+        assert_eq!(load_outcome(&world, id, name), Some(&LoadOutcome::Loaded));
+        assert_eq!(load_outcome(&world, id, "Other/Slot_1"), None);
+        world.resource_mut::<LoadTracker>().queue(name.into(), String::new());
+        assert_eq!(load_outcome(&world, id, name), None);
+    }
+
     #[test]
     fn search_filters_and_paginates_real_rows_without_exposing_endpoints() {
         let mut menu = Menu {

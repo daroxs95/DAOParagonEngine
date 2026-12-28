@@ -89,6 +89,29 @@ pub struct Host {
     shared: Shared,
 }
 
+/// Hold the local game port while the title loads a campaign. No connection
+/// is serviced until the engine confirms which save it actually loaded.
+pub struct LobbyReservation {
+    socket: TcpListener,
+    invite: Invite,
+}
+
+impl LobbyReservation {
+    pub fn reserve() -> io::Result<Self> {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))?;
+        let invite = Invite::new(Ipv4Addr::LOCALHOST)?;
+        Ok(Self { socket, invite })
+    }
+
+    pub fn code(&self) -> String {
+        self.invite.code()
+    }
+
+    pub fn start(self, save: Vec<u8>) -> io::Result<Host> {
+        Host::listen(self.socket, self.invite, save)
+    }
+}
+
 impl Host {
     pub fn start(invite: Invite, save: Vec<u8>) -> io::Result<Self> {
         let socket = TcpListener::bind((invite.ip, PORT))?;

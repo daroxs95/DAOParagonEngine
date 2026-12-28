@@ -35,14 +35,32 @@ pub struct Campaign {
     pub fingerprint: String,
 }
 
-pub fn campaigns() -> io::Result<Vec<Campaign>> {
+fn campaign_slots() -> io::Result<Vec<super::Slot>> {
     let root = paragon_assets::profile_folder().ok_or_else(|| err("Missing game profile"))?;
-    Ok(slots(&root)?
+    slots(&root)
+}
+
+pub fn campaigns() -> io::Result<Vec<Campaign>> {
+    Ok(campaign_slots()?
         .into_iter()
         .enumerate()
         .map(|(index, slot)| describe(index, &slot))
         .collect())
 }
+
+/// Resolve the confirmed selection against the current profile before sharing a save.
+pub fn selected_campaign(campaign: &Campaign) -> io::Result<String> {
+    selected_name(campaign, &campaign_slots()?)
+}
+
+fn selected_name(campaign: &Campaign, saves: &[super::Slot]) -> io::Result<String> {
+    saves
+        .get(campaign.index)
+        .filter(|s| campaign.fingerprint == describe(campaign.index, s).fingerprint)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| err("Saves changed. Select again."))
+}
+
 fn describe(index: usize, slot: &super::Slot) -> Campaign {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -92,8 +110,7 @@ pub struct Room {
 }
 
 impl Room {
-    pub fn from_launcher() -> Option<Self> {
-        let spec = std::env::var("PARAGON_LOBBY_CHANNEL").ok()?;
+    pub fn connect(spec: &str) -> Option<Self> {
         let (port, rest) = spec.split_once(':')?;
         let (key, id) = rest.split_once(':')?;
         let port = port.parse::<u16>().ok().filter(|&p| p >= 1024)?;
@@ -104,12 +121,18 @@ impl Room {
         let key = key.to_owned();
         let state = Arc::new(Mutex::new(State::default()));
         let link = state.clone();
-        std::thread::spawn(move || {
-            let _ = exchange(port, &key, &link);
-            link.lock().unwrap().closed = true;
-        });
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = exchange(port, &key, &link);
+                link.lock().unwrap().closed = true;
+            })
+            .ok()?;
         Some(Self { name, state })
     }
+    pub fn closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
     pub fn update(&self, occupied: bool, accept: bool, decline: bool) -> String {
         let mut state = self.state.lock().unwrap();
         state.occupied = occupied;
@@ -205,43 +228,39 @@ pub(super) fn join_command(mode: &str, id: Option<String>) -> io::Result<()> {
 }
 
 #[cfg(feature = "internet")]
-pub(super) fn host_command(index: &str, fingerprint: &str) -> io::Result<()> {
-    use super::{Invite, PORT, base_game, internet::Session, wait_for_game};
+fn local_invite(code: &str) -> io::Result<super::Invite> {
+    let invite = super::Invite::parse(code)?;
+    if invite.ip != Ipv4Addr::LOCALHOST {
+        return Err(err("Expected a local host game"));
+    }
+    Ok(invite)
+}
+
+/// The title already owns the game and its save. Only publish the listing once
+/// that game authenticates over the channel sent down its private stdout pipe.
+#[cfg(feature = "internet")]
+pub(super) fn host_command() -> io::Result<()> {
+    use super::{Invite, internet::Session};
+    use std::io::IsTerminal;
     use std::net::TcpListener;
     use subtle::ConstantTimeEq;
 
-    let index = index.parse::<usize>().map_err(|_| err("Invalid save"))?;
-    let profile = paragon_assets::profile_folder().ok_or_else(|| err("Missing profile"))?;
-    let saves = slots(&profile)?;
-    let slot = saves
-        .get(index)
-        .filter(|s| fingerprint == describe(index, s).fingerprint)
-        .ok_or_else(|| err("Saves changed. Select again."))?;
+    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+        return Err(err("Open a lobby from the game menu"));
+    }
+    let code = std::env::var("PARAGON_COOP_HOST").map_err(|_| err("Missing host game"))?;
+    let invite = local_invite(&code)?;
     let local = Ipv4Addr::LOCALHOST;
-    drop(TcpListener::bind((local, PORT))?);
     let listener = TcpListener::bind((local, 0))?;
     listener.set_nonblocking(true)?;
     let channel_key = Invite::new(local)?.key;
-    let invite = Invite::new(local)?;
     let pending = Arc::new(Mutex::new(None));
     let approve = approver(pending.clone());
     let (session, id) = Session::lobby(&invite, approve)?;
-    let mut game = base_game()?;
-    quiet(&mut game);
-    game.env("PARAGON_LOAD", &slot.name)
-        .env("PARAGON_COOP_HOST", invite.code())
-        .env_remove("PARAGON_LOBBY_PORT")
-        .env(
-            "PARAGON_LOBBY_CHANNEL",
-            format!("{}:{channel_key}:{id}", listener.local_addr()?.port()),
-        );
-    signal("OPENING")?;
-    let mut child = game.spawn()?;
-    signal("READY")?;
-    wait_for_game(&mut child, (local, PORT).into())?;
+    signal(&format!("CHANNEL {}:{channel_key}:{id}", listener.local_addr()?.port()))?;
     let start = Instant::now();
     loop {
-        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(180) {
+        if start.elapsed() > Duration::from_secs(180) {
             return Ok(());
         }
         match listener.accept() {
@@ -331,6 +350,71 @@ fn serve_game(stream: &mut TcpStream, listing: super::discovery::Listing, pendin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_campaign_requires_the_same_slot_and_modification_time() {
+        let mut saves = [super::super::Slot {
+            name: "Warden/Slot_1".into(),
+            path: Default::default(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        }];
+        let choice = describe(0, &saves[0]);
+        assert_eq!(selected_name(&choice, &saves).unwrap(), "Warden/Slot_1");
+        assert!(selected_name(&choice, &[]).is_err());
+        saves[0].name = "Warden/Slot_2".into();
+        assert!(selected_name(&choice, &saves).is_err());
+        saves[0].name = "Warden/Slot_1".into();
+        saves[0].modified += Duration::from_secs(1);
+        assert!(selected_name(&choice, &saves).is_err());
+    }
+
+    #[cfg(feature = "internet")]
+    #[test]
+    fn in_place_host_accepts_only_the_game_on_loopback() {
+        let key = "a".repeat(64);
+        assert!(local_invite(&format!("DAO2:127.0.0.1:{key}")).is_ok());
+        assert!(local_invite(&format!("DAO2:100.64.0.1:{key}")).is_err());
+        assert!(local_invite("DAO2:127.0.0.1:bad").is_err());
+    }
+
+    #[test]
+    fn room_authenticates_and_detects_a_closed_helper() -> io::Result<()> {
+        use std::{net::TcpListener, thread, time::Instant};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let key = "a".repeat(64);
+        let id = "b".repeat(44);
+        assert!(Room::connect(&format!("0:{key}:{id}")).is_none());
+        assert!(Room::connect(&format!("{port}:invalid:{id}")).is_none());
+        assert!(Room::connect(&format!("{port}:{key}:invalid")).is_none());
+        let room = Room::connect(&format!("{port}:{key}:{id}")).unwrap();
+        let start = Instant::now();
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(4) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        channel_timeouts(&stream)?;
+        let mut received = [0; 64];
+        stream.read_exact(&mut received)?;
+        assert_eq!(received.as_slice(), key.as_bytes());
+        assert!(!room.closed());
+        drop(stream);
+        let start = Instant::now();
+        while !room.closed() {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     #[test]
     fn label_is_short_and_does_not_render_remote_text() {
         let one = room_name(&"a".repeat(44)).unwrap();

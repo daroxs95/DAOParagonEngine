@@ -4,7 +4,7 @@ Both players run the same Windows x64 build of **paragon.exe**. Each PC renders 
 
 ## Start from the game
 
-Open **paragon.exe** and choose **Multiplayer**. Use **Host Game** for a campaign, **Find Game** for the lobby browser, or **Test on One PC** for two temporary games. Use the same build on both PCs and keep all three executables together. The game starts the networking helpers in the background. The title window closes as the campaign window opens.
+Open **paragon.exe** and choose **Multiplayer**. Use **Host Game** for a campaign, **Find Game** for the lobby browser, or **Test on One PC** for two temporary games. Use the same build on both PCs and keep all three executables together. The game starts the networking helpers in the background. Hosting keeps the current game window open. Joining a friend and testing on one PC launch separate games with temporary profiles.
 
 ## Try both windows on one PC
 
@@ -17,10 +17,10 @@ Use a save in a playable area with the hero selected and at least one other livi
 
 ## Two PCs over the internet
 
-Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. The launchers disable Paragon mods. No game files are included here.
+Each PC needs the same build, a working installation of Dragon Age: Origins and the DLC used in the save. Run the game once on each PC to set up the local profile. Use matching content and disable custom overrides. If you have Paragon mods installed, start the host with `PARAGON_NO_MODS=1`. No game files are included here.
 
 1. Player 1 chooses **Multiplayer → Host Game**. Back up the campaign and pick a save. The newest saves appear first. Type part of a name to narrow the list, use **Backspace** to edit it or click **Next** to page through results. Choose **Open Lobby** to play on your real profile.
-2. Wait for the game to load. Tell your friend the name on the in-game banner, for example **Raven 4821**. Anyone using the directory can see an open lobby and ask to join. A **LAN** label means that only local discovery is active.
+2. The normal loading screen opens in the same window. The lobby appears only once the selected save finishes loading and you enter play. Tell your friend the name on the in-game banner, for example **Raven 4821**. Anyone using the directory can see an open lobby and ask to join. A **LAN** label means that only local discovery is active.
 3. Player 2 opens **Multiplayer → Find Game**. Type part of the name or number to filter, or click **Refresh** to search again. Pick the matching name and choose **Request to Join**.
 4. Compare the four digits shown on both screens with your friend. Player 1 presses **Ctrl+Y** to approve the matching request or **Ctrl+N** to decline. The prompt expires after about 40 seconds. Only approve someone you trust. After approval, Player 2 receives a save copy in a temporary profile.
 5. The lobby is hidden while the second seat is occupied. To reconnect, search for it again when it reopens. Loading another save or closing the host session ends that lobby.

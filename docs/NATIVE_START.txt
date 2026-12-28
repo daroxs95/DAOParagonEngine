@@ -19,6 +19,7 @@ to end the test. The second window is muted. Test progress is discarded.
 PLAY WITH A FRIEND
 1. Player 1 backs up the campaign and chooses Multiplayer > Host Game.
    Choose a save and select Open Lobby. The newest saves are first.
+   The save loads in the same window. The lobby appears once play begins.
 2. Tell your friend the name shown in the game. A LAN label means only
    nearby players on your local network can find the lobby.
 3. Player 2 chooses Multiplayer > Find Game. Type part of the name to
