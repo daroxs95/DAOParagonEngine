@@ -44,9 +44,9 @@ impl Start {
     /// others, the start menu and creation before it when the game starts at the menu; none where PARAGON_GUI=off
     /// leaves them out for Paragon's stand-ins.
     #[cfg(feature = "gui")]
-    pub(super) fn gui_movies(self) -> Option<Vec<String>> {
+    pub(super) fn gui_movies(self, allow_return_to_menu: bool) -> Option<Vec<String>> {
         let movie = self.gui_named.unwrap_or_else(|| {
-            if self.start_menu {
+            if self.start_menu || allow_return_to_menu {
                 "startmenu2,newgame,credits,prccontentmanager,chargen,hud"
             } else {
                 "hud"
@@ -116,6 +116,21 @@ impl Start {
             .collect();
         Some(movies)
     }
+}
+
+#[cfg(all(test, feature = "gui", feature = "coop"))]
+#[test]
+fn coop_direct_load_includes_the_menu_to_return_to() {
+    let direct = || Start {
+        gui_named: None,
+        start_menu: false,
+        front_end: false,
+    };
+    let movies = direct().gui_movies(true).unwrap();
+    for required in ["mainmenu", "startmenu2", "chargen", "saveload", "floatylayer"] {
+        assert_eq!(movies.iter().filter(|name| name.as_str() == required).count(), 1);
+    }
+    assert!(!direct().gui_movies(false).unwrap().iter().any(|m| m == "startmenu2"));
 }
 
 /// The install's index at `game`, read with what the player's options choose before any file is: the texture quality

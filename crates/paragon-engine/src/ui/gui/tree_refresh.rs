@@ -205,6 +205,11 @@ pub(super) fn refresh_tree(
         .get_resource::<paragon_plugin::hooks::ModHudOverrides>()
         .is_some_and(paragon_plugin::hooks::ModHudOverrides::is_pause_indicator_suppressed);
     tree.user_paused = w.user_paused() && !suppress_pause;
+    // The controller HUD only animates its native ribbon on a user pause.
+    #[cfg(feature = "coop")]
+    if tree.paused && !suppress_pause && world.contains_resource::<crate::coop::status::Notice>() {
+        tree.user_paused = true;
+    }
     tree.survival_skill = w.tracking().survival.rank;
     tree.mapview.pending_target = pending_target_view(w, under_cursor.as_deref(), &talks);
     tree.saving_enabled = paragon_core::save::ask::saving_enabled(w);

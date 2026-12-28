@@ -194,9 +194,9 @@ fn act(game: &mut Game<'_>, actor: u32, locked: Option<u32>, skill: bool, reques
     }
     let Some((slot, id)) = quick_ability(game.world, game.tables, actor, requested) else {
         return if requested.is_some() {
-            "Choose an offensive ability in your quickbar"
+            "Choose an offensive ability"
         } else {
-            "No offensive ability on this quickbar"
+            "No offensive ability slotted"
         };
     };
     let mask = abi_base::target_type(game.tables, id).unwrap_or_default();
@@ -382,13 +382,13 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         release(world, s, true);
     }
     let Some((actor, entity, area)) = next else {
-        return waiting("Waiting for a living companion outside the host selection");
+        return waiting("Waiting for a companion");
     };
     let mut seat = if let Some(previous) = previous {
         previous
     } else {
         if paused {
-            return waiting("Waiting for the host to resume");
+            return waiting("Waiting for Player 1");
         }
         world.entity_mut(entity).insert(GuestControlled);
         // The old follower may still be walking to a formation slot. Preserve other scripted orders.

@@ -7,7 +7,7 @@ Both players run the same Windows x64 build of **paragon.exe**. Each PC renders 
 1. Open the **dist** folder in the checkout, or extract the Windows ZIP into its own folder. Keep all three EXE files together.
 2. Double-click **Test two games.cmd**. The launcher copies the latest save into a temporary profile, opens Player 1 and starts a second copy for Player 2. Wait through both loading screens.
 3. Click the **Player 2** window. Hold **W** to walk, **Q** to orbit, then press **Tab** to change companions. The host should see the companion move and keep its own camera. Click the Player 1 window to drive the host.
-4. Close both games using their window close buttons. Let the launcher exit normally so it can clear temporary files. This local test discards progress. It mutes the second game and only uses loopback.
+4. Quit Player 1 to the desktop and let Player 2 and the launcher close automatically. The launcher clears both temporary profiles on normal exit. This local test discards progress, mutes the second game and only uses loopback.
 
 Use a save in a playable area with the hero selected and at least one other living, controllable party member. To try another save, open PowerShell in the folder containing the EXEs and run `.\companion-host.exe --pair 2` for the second newest. Replace 2 with any positive save index. Only the focused game receives keyboard input.
 
@@ -18,7 +18,15 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 1. Connect the two machines to a private [Tailscale network](https://tailscale.com/download/windows) where they can see each other. Use the standard Windows installation. The guest must be able to reach TCP **39772** on the host's [Tailscale IPv4 address](https://tailscale.com/docs/concepts/tailscale-ip-addresses). Keep the port closed on the public internet. No port forwarding or web server is required.
 2. **Player 1** should back up the campaign and run **companion-host.exe**. Choose a numbered save. The host uses the real profile and can save progress. Leave the console open and share the entire private `DAO2:` invitation only with Player 2.
 3. **Player 2** runs **companion-join.exe**, pastes the code and presses Enter. The game opens and loads the host's save in a temporary profile. The host briefly holds the game while Player 2 loads. If the save was already paused, Player 1 can resume it.
-4. To reconnect, run the join launcher again with the current invitation. To end the session, press **Ctrl+Shift+F12** in Player 1's game or close it. Starting a new host creates a new code. Loading another save requires a new session.
+4. If Player 2 disconnects while the host is still running the session, run the join launcher again with the current invitation. Starting a new host creates a new code. Loading another save requires a new session.
+
+## Pausing and ending a session
+
+- **Esc** opens Player 1's pause menu. Player 2 sees the reason for the pause in the game's own ribbon. Resume play to continue together.
+- **Ctrl+Shift+F12** ends co-op and lets Player 1 continue the campaign solo.
+- **Return to the main menu** ends co-op and takes Player 1 to the title screen. **Quit to desktop** closes Player 1's game.
+
+When the session ends, Player 2 sees **Session ended** for four seconds and the guest game closes automatically. The guest profile is temporary. To play together again, close the remaining game window and start a fresh session from the launcher.
 
 **Privacy.** Only play with a trusted friend. The guest receives the selected PC save, including character and campaign data, plus refreshed checkpoints. Treat these as copies the other player can retain. The launcher cleans up its own temporary profile on a normal exit. The protocol relies on the private network for encryption. An invitation grants access to the open session. Do not post the code or console screenshots. The executable files are unsigned.
 
@@ -36,7 +44,7 @@ Each PC needs the same build, a working installation of Dragon Age: Origins and 
 | R | Request an offensive ability from the current quickbar |
 | 1 through 0 or click a quickbar slot | Request that slot's eligible offensive ability against the selected or nearest target |
 
-Target selection clears on pause, companion change or loss of the target. Right-clicking an enemy requests an attack using the same targeting rules as Space. Use T to choose a different target. A notice in the guest window explains when Player 1 is in a menu, conversation or cutscene.
+Target selection clears on pause, companion change or loss of the target. Right-clicking an enemy requests an attack using the same targeting rules as Space. Use T to choose a different target. The ribbon at the top shows the target and brief action feedback during play. It also tells Player 2 when Player 1 is in a menu, conversation or cutscene.
 
 Player 1 uses the normal game controls. Host selection takes priority. If the host selects Player 2's companion, the guest switches to another eligible companion or waits. Select the hero alone to free the other party members. Only the host manages dialogue, inventory, saves, party changes, pauses and travel. A guest cannot create a character, select the hero or issue arbitrary commands. Guest controls currently require a mouse and keyboard.
 

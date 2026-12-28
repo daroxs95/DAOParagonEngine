@@ -167,6 +167,7 @@ fn base_game() -> io::Result<Command> {
     }
     let mut game = Command::new(binary);
     game.env("PARAGON_NO_MODS", "1")
+        .env_remove("PARAGON_GUI")
         .env_remove("PARAGON_COOP_TOKEN")
         .env_remove("PARAGON_COOP_HOST")
         .env_remove("PARAGON_COOP_JOIN")
@@ -258,7 +259,7 @@ pub fn host() -> io::Result<()> {
     let available = slots(&profile)?;
     println!("PARAGON   /   Native companion co-op\n");
     let choice = if let Some(index) = preset {
-        println!("Two windows, one PC. Temporary copies only. Close both games to finish.");
+        println!("Two windows, one PC. Temporary copies only. Quit Player 1 to finish.");
         index
     } else {
         println!("Newest saves first. Pick a save with living companions.");
@@ -308,8 +309,11 @@ pub fn host() -> io::Result<()> {
         );
         Ok(())
     };
-    if let Err(e) = &guest {
-        eprintln!("{e} Close Player 1 to exit.");
+    if pair && child.try_wait()?.is_none() {
+        if let Err(e) = &guest {
+            eprintln!("{e}");
+        }
+        println!("Player 2 closed. Close the Player 1 window to finish the test.");
     }
     if !child.wait()?.success() {
         return Err(err("Host game exited with an error"));

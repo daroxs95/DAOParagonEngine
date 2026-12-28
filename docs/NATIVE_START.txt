@@ -7,7 +7,7 @@ EXE files together. Open paragon.exe directly for solo play.
 TRY IT HERE
 Double-click "Test two games.cmd". This starts two copies of the game with
 temporary profiles and the latest save. Click the Player 2 window. Hold W
-to move, Q to rotate and press Tab to change companions. Close both games
+to move, Q to rotate and press Tab to change companions. Quit Player 1
 to end the test. The second window is muted. Test progress is discarded.
 
 PLAY WITH A FRIEND
@@ -29,7 +29,14 @@ R requests an offensive ability.
 
 PLAYER 1
 Select just the hero to let Player 2 take an active companion.
-Ctrl+Shift+F11 refreshes the guest's view. Ctrl+Shift+F12 ends co-op.
+Ctrl+Shift+F11 refreshes the guest's view. Ctrl+Shift+F12 switches to solo.
+
+PAUSING AND EXITING
+Open the pause menu with Esc. Resume to keep playing together.
+Returning to the main menu ends co-op and leaves Player 1 at the title
+screen. Quitting to desktop closes Player 1. In either case Player 2 sees
+"Session ended" for four seconds and then closes automatically.
+To play together again, start a new session from the launcher.
 
 Some world changes, scripted scenes and effects can differ between PCs.
 See COMPANION_COOP.md for setup, limits and troubleshooting.

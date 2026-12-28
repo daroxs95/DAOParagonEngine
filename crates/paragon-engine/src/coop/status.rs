@@ -1,25 +1,29 @@
-//! Show short co-op notices even if a fullscreen window hides its title bar.
+//! Co-op notices use the native ribbon. Only its movie sees the request to animate.
 use super::party::{self, GuestView};
 use crate::scripting::rules;
-use bevy::{picking::Pickable, prelude::*};
+use bevy::prelude::*;
 use paragon_core::gui::GameMode;
+use std::sync::Arc;
 
 fn blocked(mode: GameMode) -> &'static str {
     match mode {
         GameMode::Gui => "Player 1 is in a menu",
-        GameMode::Dialog => "Player 1 is in a conversation",
-        GameMode::Movie | GameMode::Cutscene => "Player 1 is watching a scene",
-        GameMode::CharGen => "Player 1 is editing a character",
+        GameMode::Dialog => "Player 1 is in dialogue",
+        GameMode::Movie | GameMode::Cutscene => "Cutscene in progress",
+        GameMode::CharGen => "Player 1 is in character setup",
         GameMode::PartyPicker => "Player 1 is choosing the party",
         GameMode::Dead => "The party has fallen",
-        GameMode::Loading => "Player 1 is loading the area",
-        _ => "Waiting for Player 1 to resume",
+        GameMode::Loading => "Player 1 is loading",
+        GameMode::Pregame => "Session ended",
+        _ => "Waiting for Player 1",
     }
 }
 
 fn target_label(name: &str) -> String {
-    let clean: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
-    format!("Target  ·  {}", clean.trim())
+    let mut chars = name.chars().filter(|c| !c.is_control());
+    let clean: String = chars.by_ref().take(23).collect();
+    let suffix = if chars.next().is_some() { "…" } else { "" };
+    format!("Target  ·  {}{suffix}", clean.trim())
 }
 
 pub(super) fn message(world: &World, guest: &GuestView) -> String {
@@ -32,7 +36,7 @@ pub(super) fn message(world: &World, guest: &GuestView) -> String {
         return blocked(mode).into();
     }
     if rules.paused() {
-        return "Game paused by Player 1".into();
+        return "Player 1 paused the game".into();
     }
     if !guest.status.is_empty() {
         return guest.status.into();
@@ -40,79 +44,100 @@ pub(super) fn message(world: &World, guest: &GuestView) -> String {
     guest.target.as_deref().map(target_label).unwrap_or_default()
 }
 
-#[derive(Resource)]
-struct Notice {
-    root: Entity,
-    text: String,
-}
+#[derive(Resource, Clone, PartialEq)]
+pub(crate) struct Notice(pub(super) Arc<str>);
 
 pub(super) fn show(world: &mut World, text: &str) {
-    if let Some(notice) = world.get_resource::<Notice>() {
-        if notice.text == text && world.get_entity(notice.root).is_ok() {
-            return;
-        }
-        let root = notice.root;
-        world.remove_resource::<Notice>();
-        if let Ok(entity) = world.get_entity_mut(root) {
-            entity.despawn();
-        }
-    }
     if text.is_empty() {
-        return;
+        world.remove_resource::<Notice>();
+    } else if world.get_resource::<Notice>().is_none_or(|n| n.0.as_ref() != text) {
+        world.insert_resource(Notice(text.into()));
     }
-    // Draw on the game's normal UI camera. Neither the notice nor its container intercepts clicks.
-    let root = world
-        .spawn((
-            Pickable::IGNORE,
-            GlobalZIndex(400),
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Percent(8.0),
-                left: Val::Percent(15.0),
-                right: Val::Percent(15.0),
-                justify_content: JustifyContent::Center,
-                ..default()
-            },
-            children![(
-                Pickable::IGNORE,
-                Text::new(text),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(16.0),
-                    ..default()
-                },
-                TextColor(Color::srgb(1.0, 0.90, 0.68)),
-                TextShadow::default(),
-                BackgroundColor(Color::srgba(0.06, 0.04, 0.025, 0.88)),
-                BorderColor::all(Color::srgba(0.74, 0.54, 0.25, 0.8)),
-                Node {
-                    border: UiRect::all(Val::Px(1.0)),
-                    padding: UiRect::axes(Val::Px(14.0), Val::Px(5.0)),
-                    ..default()
-                }
-            )],
-        ))
-        .id();
-    world.insert_resource(Notice {
-        root,
-        text: text.to_owned(),
-    });
 }
+
+#[cfg(feature = "gui")]
+mod native {
+    use super::*;
+    use paragon_gui::player::{ExternalValue, Gui};
+
+    /// Keep a copy of the real localized string, including the player's language.
+    struct Ribbon {
+        field: String,
+        original: String,
+    }
+
+    impl Ribbon {
+        fn find(gui: &mut Gui) -> Option<Self> {
+            // The PC movie has an unnamed wrapper between PauseIndicator_mc and Text_mc.
+            // Restrict writes to this indicator, even if the layer has other text clips.
+            let clip = gui.find_clip_path("Text_mc")?;
+            if !clip.split('.').any(|s| s == "PauseIndicator_mc") {
+                return None;
+            }
+            let field = format!("{clip}.TextField.text");
+            let ExternalValue::String(original) = gui.get_variable(&field) else {
+                return None;
+            };
+            if original.is_empty() {
+                return None;
+            }
+            Some(Self { field, original })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Hud {
+        ribbon: Option<Ribbon>,
+    }
+
+    impl Hud {
+        /// Only play the animation if the text field resolved and accepted the notice.
+        pub(crate) fn update(&mut self, gui: &mut Gui, notice: Option<&Notice>, paused: bool) -> bool {
+            if let Some(n) = notice {
+                if self.ribbon.is_none() {
+                    self.ribbon = Ribbon::find(gui);
+                }
+                if let Some(ribbon) = &self.ribbon
+                    && gui.enforce_variable(&ribbon.field, ExternalValue::String(n.0.to_string()))
+                {
+                    return true;
+                }
+                // Flash can recreate the child on a load or interface switch.
+                self.ribbon = None;
+            } else if paused && let Some(ribbon) = self.ribbon.take() {
+                // Restore on a genuine pause. Restoring sooner would flash the word
+                // "Paused" during the exit animation while the player is moving.
+                gui.enforce_variable(&ribbon.field, ExternalValue::String(ribbon.original));
+            }
+            false
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+pub(crate) use native::Hud;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn notices_replace_one_another_without_stacking_or_remaining_after_play_resumes() {
+    fn one_native_notice_without_any_custom_ui_entities() {
         let mut world = World::new();
         show(&mut world, blocked(GameMode::Gui));
-        let root = world.resource::<Notice>().root;
+        let menu = world.resource::<Notice>().clone();
         show(&mut world, blocked(GameMode::Gui));
-        assert_eq!(world.resource::<Notice>().root, root);
+        assert!(Arc::ptr_eq(&menu.0, &world.resource::<Notice>().0));
         show(&mut world, blocked(GameMode::Dialog));
-        assert!(world.get_entity(root).is_err());
-        assert_eq!(world.query::<&Text>().iter(&world).count(), 1);
-        show(&mut world, "");
+        assert_eq!(world.resource::<Notice>().0.as_ref(), blocked(GameMode::Dialog));
+        // Bevy also tracks resource entities. Only UI nodes and text would draw an overlay.
+        assert_eq!(world.query::<&Node>().iter(&world).count(), 0);
         assert_eq!(world.query::<&Text>().iter(&world).count(), 0);
-        assert!(target_label(&"x\n".repeat(300)).len() < 100);
+        show(&mut world, "");
+        assert!(!world.contains_resource::<Notice>());
+        assert_eq!(target_label("Wolf\n"), "Target  ·  Wolf");
+        assert_eq!(
+            target_label(&"x\n".repeat(300)),
+            format!("Target  ·  {}…", "x".repeat(23))
+        );
     }
 }

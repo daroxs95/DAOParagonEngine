@@ -124,9 +124,18 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
             .chain(),
     );
     insert_start(&mut app, loaded, start.start_menu);
+    // A co-op host boots directly into a save, but Exit to Main Menu still needs the
+    // complete front end. Register those movies without starting on the title screen.
+    #[cfg(all(feature = "gui", feature = "coop"))]
+    let allow_return_to_menu = matches!(&multiplayer, crate::coop::Mode::Host(_));
+    #[cfg(all(feature = "gui", not(feature = "coop")))]
+    let allow_return_to_menu = false;
     #[cfg(feature = "gui")]
-    if let Some(movies) = start.gui_movies() {
+    if let Some(movies) = start.gui_movies(allow_return_to_menu) {
         app.add_plugins(ui::gui::GuiPlugin(movies));
+        if allow_return_to_menu {
+            app.world().resource::<ui::gui::SharedTree>().lock().front_end = 2;
+        }
     }
     // Register built-in and external WASM mods unless disabled via PARAGON_NO_MODS.
     let no_mods = app.world().resource::<Settings>().no_mods;

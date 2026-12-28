@@ -1,9 +1,11 @@
 //! Two running copies of Paragon. Player 1 owns the simulation and campaign. Player 2
 //! renders a local world and submits only the controls of an eligible party member.
 pub(crate) mod controls;
+#[cfg(feature = "gui")]
+mod menu_test;
 pub(crate) mod party;
 pub(crate) mod replica;
-mod status;
+pub(crate) mod status;
 
 use crate::{
     frame::{InputDispatchSet, WorldPassSet},
@@ -14,6 +16,7 @@ use crate::{
 };
 use bevy::{prelude::*, window::PrimaryWindow};
 use paragon_coop::{Client, GuestUpdate, Host, Input, Invite, SAVE_NAME, Snapshot};
+use paragon_core::gui::GameMode;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -113,7 +116,23 @@ struct Joining {
     trace: Trace,
 }
 
+/// The guest uses a disposable profile. Show the end of the session before closing it.
+#[derive(Resource)]
+struct Leaving(Instant);
+
+fn finish_guest(world: &mut World) {
+    if world
+        .get_resource::<Leaving>()
+        .is_some_and(|s| s.0.elapsed() >= Duration::from_secs(4))
+    {
+        world.remove_resource::<Leaving>();
+        world.write_message(AppExit::Success);
+    }
+}
+
 pub(crate) fn install(app: &mut App, mode: Mode) {
+    #[cfg(feature = "gui")]
+    menu_test::install(app, &mode);
     match mode {
         Mode::Solo => (),
         Mode::Host(host) => {
@@ -139,7 +158,7 @@ pub(crate) fn install(app: &mut App, mode: Mode) {
                 pending: None,
                 trace: Trace::new(),
             });
-            app.add_systems(Update, guest_frame.before(InputDispatchSet));
+            app.add_systems(Update, (guest_frame, finish_guest).chain().before(InputDispatchSet));
         }
     }
 }
@@ -156,6 +175,59 @@ fn caption(world: &mut World, role: &str, message: &str) {
 
 fn in_play(world: &World) -> bool {
     !party::loading(world) && rules::rules(world).game_mode_controller().mode().is_explore_or_combat()
+}
+
+fn returned_to_menu(world: &World) -> bool {
+    #[cfg(feature = "gui")]
+    if world
+        .get_resource::<crate::ui::gui::SharedTree>()
+        .is_some_and(|tree| tree.lock().front_end == 0)
+    {
+        return true;
+    }
+    rules::has_rules(world) && rules::rules(world).game_mode_controller().mode() == GameMode::Pregame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menus_and_loads_can_resume_but_the_title_screen_ends_the_campaign() {
+        let mut game = paragon_core::world::World::default();
+        for mode in [
+            GameMode::Explore,
+            GameMode::Gui,
+            GameMode::Loading,
+            GameMode::Dialog,
+            GameMode::Dead,
+        ] {
+            game.game_mode_controller_mut().set_mode_for_test(mode);
+            assert!(!returned_to_menu(game.ecs()));
+        }
+        game.game_mode_controller_mut().set_mode_for_test(GameMode::Pregame);
+        assert!(returned_to_menu(game.ecs()));
+        #[cfg(feature = "gui")]
+        {
+            game.game_mode_controller_mut().set_mode_for_test(GameMode::Explore);
+            let tree = crate::ui::gui::SharedTree::default();
+            tree.lock().front_end = 0;
+            game.ecs_mut().insert_resource(tree);
+            assert!(returned_to_menu(game.ecs()));
+        }
+    }
+
+    #[test]
+    fn closing_the_guest_gives_one_success_exit_after_the_notice() {
+        let mut app = App::new();
+        app.insert_resource(Leaving(Instant::now()));
+        finish_guest(app.world_mut());
+        assert_eq!(app.should_exit(), None);
+        app.insert_resource(Leaving(Instant::now() - Duration::from_secs(5)));
+        finish_guest(app.world_mut());
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        assert!(!app.world().contains_resource::<Leaving>());
+    }
 }
 
 fn checkpoint(world: &World) -> Result<Vec<u8>, String> {
@@ -183,6 +255,12 @@ fn host_frame(world: &mut World) {
     let Some(mut session) = world.remove_resource::<Hosting>() else {
         return;
     };
+    // Pregame unloads the campaign. The Escape menu only pauses it.
+    // Drop the listener even if there is no guest or the new world has no actors.
+    if returned_to_menu(world) {
+        end_host(world, &session, "Session closed");
+        return;
+    }
     let shortcut = |key| {
         world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| {
             keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
@@ -250,11 +328,11 @@ fn host_frame(world: &mut World) {
         let text = if session.host.connected() {
             "Player 2 is loading"
         } else if session.initial {
-            "Waiting for Player 2  |  Ctrl+Shift+F12 for solo"
+            "Waiting for Player 2"
         } else {
             "Player 2 disconnected"
         };
-        caption(world, "Player 1", text);
+        caption(world, "Player 1", &format!("{text}  |  Ctrl+Shift+F12 for solo"));
         status::show(world, text);
         world.insert_resource(session);
         return;
@@ -284,6 +362,8 @@ fn host_frame(world: &mut World) {
         state.message = status::message(world, &guest);
         let label = if guest.actor.is_some() {
             format!("Player 2  ·  {}   {:.0}/{:.0} HP", guest.name, guest.hp, guest.max_hp)
+        } else if !in_play(world) || rules::rules(world).paused() {
+            "Player 2 connected".to_owned()
         } else {
             state.message.clone()
         };
@@ -291,7 +371,7 @@ fn host_frame(world: &mut World) {
         status::show(
             world,
             if guest.actor.is_none() && in_play(world) && !rules::rules(world).paused() {
-                "Select just your hero to free a companion for Player 2"
+                "Select only your hero"
             } else {
                 ""
             },
@@ -327,9 +407,11 @@ fn guest_frame(world: &mut World) {
     };
     let update = guest.client.poll();
     if matches!(update, GuestUpdate::Offline) {
-        eprintln!("Native guest disconnected. Close this window and paste the current invite to rejoin.");
+        eprintln!("Player 2 disconnected. Start the join launcher again to reconnect.");
         replica::suspend(world);
-        world.write_message(AppExit::Success);
+        status::show(world, "Session ended");
+        caption(world, "Player 2", "Session ended  |  Closing game");
+        world.insert_resource(Leaving(Instant::now()));
         return;
     }
     let mut input = None;
@@ -372,7 +454,7 @@ fn guest_frame(world: &mut World) {
             } else if playable {
                 "WASD move  ·  Q/E rotate  ·  Tab switch  ·  T target  ·  Space attack  ·  R ability".into()
             } else {
-                "Waiting for host or an available companion".into()
+                "Waiting for a companion".into()
             };
             status::show(
                 world,

@@ -152,6 +152,8 @@ pub(super) struct Raw {
 /// the map batches sent, and the world that stands in the app's place while the app's is lent to the movies' hooks.
 #[derive(Default)]
 pub(super) struct Kept {
+    #[cfg(feature = "coop")]
+    coop_hud: crate::coop::status::Hud,
     pointer: Pointer,
     quickbar: quickbar::Hover,
     /// The GUI system's viewport cache, made with the system (`GUISystem::GUISystem` 0x00524240) on the first frame the
@@ -853,6 +855,8 @@ fn drive_movies(
         .get_resource::<crate::coop::controls::GuestControls>()
         .filter(|guest| guest.quickbar_click)
         .map(|_| None);
+    #[cfg(feature = "coop")]
+    let notice = world.get_resource::<crate::coop::status::Notice>().cloned();
     // From here to the end of the movies' step the world is theirs to answer with.
     let lending = Lending::new(&lend, world, &mut keep.spare);
     let stepped = 'step: {
@@ -1521,6 +1525,14 @@ fn drive_movies(
                     matches!(gui.get_variable(&path), ExternalValue::Number(id) if id != 0.0)
                 });
             }
+            // Only this movie's observer sees a co-op message as a request to show
+            // the ribbon. Leave the simulation, input and every other HUD token alone.
+            #[cfg(feature = "coop")]
+            let show_ribbon = movie.name == "floatylayer" && movie.started && {
+                let paused = tree.lock().paused;
+                let visible = !suppress_pause_indicator && !loading_cover;
+                keep.coop_hud.update(gui, notice.as_ref().filter(|_| visible), paused)
+            };
             // (The tree is locked once per observer scan and released before callbacks ask the hook for more.)
             let mut paperdoll_refresh = keep.stepped_frame[i];
             if runs {
@@ -1531,7 +1543,19 @@ fn drive_movies(
                     || is_loading_cover_movie(&movie.name);
                 if let Some(pump_dt) = take_token_pump_dt(&mut movie.token_accum, delta, immediate) {
                     let _span = bevy::log::info_span!("gui pump_tokens", movie = movie.name.as_str()).entered();
-                    gui.pump_tokens(pump_dt, || tree.lock(), |t, path| t.walk(path));
+                    gui.pump_tokens(
+                        pump_dt,
+                        || tree.lock(),
+                        |t, path| {
+                            #[cfg(feature = "coop")]
+                            if show_ribbon && path == "Client.Paused" {
+                                let mut token = t.walk(path);
+                                token.text = Some("1".into());
+                                return token;
+                            }
+                            t.walk(path)
+                        },
+                    );
                     if movie.name == "quickbar" {
                         keep.quickbar.refresh(&tree, gui, keep.pointer.front() == Some(i));
                     }
