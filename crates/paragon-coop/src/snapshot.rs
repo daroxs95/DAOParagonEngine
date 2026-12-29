@@ -7,6 +7,9 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    /// Persistent start event. World deltas carry the playhead, not repeated start commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
     /// An NPC conversation is a presentation-only frame, without a playable world.
     pub dialogue: Option<DialogueView>,
     pub area: u32,
@@ -34,8 +37,100 @@ pub struct Snapshot {
     pub props: Vec<Prop>,
 }
 
-/// Only display text and the visible reply order cross the connection. In particular,
-/// the guest never loads a conversation file or runs a condition or action script.
+/// A ShowLine or PlayCutscene event. The serial changes on a second visit to the
+/// same line, but never when a vote or the available answers change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scene {
+    pub serial: u64,
+    /// Local resource key without extension. Only the installed index may resolve it.
+    pub file: String,
+    /// None denotes a standalone cut, Some denotes a line in a conversation.
+    pub line: Option<u32>,
+    pub speaker: Option<u32>,
+    pub owner: Option<u32>,
+    pub other: Option<u32>,
+    pub partner: Option<u32>,
+    pub slideshow: bool,
+    pub cut: Option<SceneCut>,
+    /// Stable identities for a guest that has not received a playable world yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<SceneIdentity>,
+}
+
+/// Only matching information, never a request to create a missing actor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneIdentity {
+    pub id: u32,
+    pub tag: String,
+    pub template: String,
+    pub hero: bool,
+    pub party: bool,
+    pub placeable: bool,
+}
+
+/// The host resolves the cast and stage once. The native player evaluates all tracks locally.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneCut {
+    pub at: [f32; 3],
+    pub turn: [f32; 4],
+    pub offset: [f32; 3],
+    pub staged: bool,
+    pub cast: Vec<(u16, u32)>,
+}
+
+impl Scene {
+    pub fn referenced_objects(&self) -> impl Iterator<Item = u32> + '_ {
+        [self.owner, self.other, self.speaker, self.partner]
+            .into_iter()
+            .flatten()
+            .chain(self.cut.iter().flat_map(|cut| cut.cast.iter().map(|&(_, id)| id)))
+    }
+
+    fn valid_identities(&self) -> bool {
+        if self.identities.len() > 256 + 4 || self.identities.windows(2).any(|p| p[0].id >= p[1].id) {
+            return false;
+        }
+        let referenced: HashSet<_> = self.referenced_objects().collect();
+        self.identities.iter().filter(|o| o.hero).count() <= 1
+            && self.identities.iter().all(|o| {
+                referenced.contains(&o.id)
+                    && label(&o.tag, 192)
+                    && label(&o.template, 192)
+                    && (!o.hero || o.party)
+                    && (!o.placeable || !o.party)
+            })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.serial != 0
+            && !self.file.is_empty()
+            && self.file.len() <= 128
+            && self
+                .file
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && [self.owner, self.other, self.speaker, self.partner]
+                .into_iter()
+                .flatten()
+                .all(super::object_id)
+            && (self.line.is_some() || self.cut.is_some())
+            && self.line.is_none_or(|line| line < 1_000_000)
+            && (!self.slideshow || (self.line.is_some() && self.cut.is_none()))
+            && self.cut.as_ref().is_none_or(|cut| {
+                cut.cast.len() <= 256
+                    && cut.cast.iter().all(|&(_, id)| super::object_id(id))
+                    && cut.cast.windows(2).all(|ab| ab[0].0 < ab[1].0)
+                    && cut.at.iter().chain(&cut.offset).all(|v| v.abs() <= 1_000_000.)
+                    && (0.99..=1.01).contains(&cut.turn.iter().map(|n| n * n).sum::<f32>())
+            })
+            && self.valid_identities()
+    }
+}
+
+/// Only the host evaluates the visible reply order, conditions and action scripts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueView {
@@ -122,6 +217,9 @@ pub struct Unit {
     pub fighting: bool,
     pub armed: [bool; 2],
     pub moving: bool,
+    /// The host is playing a start, stop or standing turn from its movement tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transition: bool,
     /// A local animation table row, never a gameplay command.
     pub action: i32,
     pub plays: u32,
@@ -141,6 +239,7 @@ impl Unit {
             && self.hp.abs() <= 10_000_000.0
             && self.stamina.abs() <= 10_000_000.0
             && (0..=65535).contains(&self.action)
+            && (!self.transition || (!self.dead && self.action > 1))
             && self.speed.abs() <= 32.0
             && (!self.hero || self.party)
     }
@@ -196,7 +295,13 @@ impl Snapshot {
 
     /// A disconnected or loading host may send an empty snapshot without a controlled actor.
     pub fn valid(&self) -> bool {
-        if self.dialogue.as_ref().is_some_and(|view| {
+        if self.scene.as_ref().is_some_and(|scene| {
+            !scene.valid()
+                || self.actor.is_some()
+                || !self.units.is_empty()
+                || !self.props.is_empty()
+                || !(0..=86_400_000).contains(&self.world_ms)
+        }) || self.dialogue.as_ref().is_some_and(|view| {
             !view.valid() || self.actor.is_some() || !self.units.is_empty() || !self.props.is_empty()
         }) || self.units.len() > Self::MAX_UNITS
             || self.equipment.is_some_and(|(seq, result)| {
@@ -254,6 +359,49 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_identities_are_bounded_unique_and_only_for_referenced_objects() {
+        let mut scene = Scene {
+            serial: 1,
+            file: "meeting".into(),
+            line: Some(0),
+            speaker: Some(3),
+            owner: Some(3),
+            partner: Some(4),
+            identities: vec![
+                SceneIdentity {
+                    id: 3,
+                    tag: "merchant".into(),
+                    ..Default::default()
+                },
+                SceneIdentity {
+                    id: 4,
+                    hero: true,
+                    party: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(scene.valid());
+        let encoded = serde_json::to_vec(&scene).unwrap();
+        assert_eq!(serde_json::from_slice::<Scene>(&encoded).unwrap(), scene);
+        for id in [3, 5] {
+            scene.identities[1].id = id;
+            assert!(!scene.valid());
+        }
+        scene.identities[1].id = 4;
+        scene.identities[0].placeable = true;
+        assert!(scene.valid());
+        scene.identities[0].party = true;
+        assert!(!scene.valid());
+        scene.identities[0].party = false;
+        scene.identities[0].tag = "x".repeat(193);
+        assert!(!scene.valid());
+        scene.identities[0].tag = "x\ny".into();
+        assert!(!scene.valid());
+    }
 
     #[test]
     fn destinations_are_finite_and_unique_per_selected_member() {

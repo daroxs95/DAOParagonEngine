@@ -95,6 +95,7 @@ pub(crate) fn restore(world: &mut World) {
     let Some(profile) = world.remove_resource::<Profile>() else {
         return;
     };
+    crate::coop::scene::stop(world);
     world.remove_resource::<Joining>();
     world.remove_resource::<crate::coop::Leaving>();
     if world.contains_resource::<controls::GuestControls>() {

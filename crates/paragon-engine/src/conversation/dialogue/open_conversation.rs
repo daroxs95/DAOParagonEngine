@@ -30,7 +30,7 @@ pub struct Dialogue {
 
 impl Dialogue {
     /// The install's reading of the active conversation's file, read once a conversation.
-    pub(in crate::conversation) fn follow_source(&mut self, install: &paragon_assets::Index) {
+    pub(crate) fn follow_source(&mut self, install: &paragon_assets::Index) {
         let Some(name) = self.mode.file().map(|f| &f.name) else {
             self.source = None;
             return;

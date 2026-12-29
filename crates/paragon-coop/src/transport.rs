@@ -1,6 +1,6 @@
 //! Length-prefixed TCP on localhost or the verified private network. The game's render thread
 //! never waits for a socket. Only the host can send saves, and no path is part of the protocol.
-use super::{Controls, Input, Invite, PORT, Snapshot, private_address};
+use super::{Controls, Input, Invite, PORT, PresentationEvent, Snapshot, private_address};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-pub(crate) const MAGIC: &[u8; 8] = b"DAONAT07";
+pub(crate) const MAGIC: &[u8; 8] = b"DAONAT08";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 // Includes two bounded lists of world objects and escaped labels in a crowded area.
 const SNAP_LIMIT: usize = 384 * 1024;
@@ -27,6 +27,12 @@ const CHECKPOINT: u8 = 1;
 const WORLD: u8 = 2;
 const COMPRESSED_WORLD: u8 = 3;
 const DELTA: u8 = 4;
+const EVENTS: u8 = 5;
+// A burst of effects can span several records. A host socket that stops draining
+// and a guest that stops rendering each have a separate, finite backlog.
+const EVENT_BATCH: usize = 64;
+const EVENT_LIMIT: usize = 64 * 1024;
+const EVENT_BACKLOG: usize = 1024;
 const MAX_IN_FLIGHT: u32 = 6;
 const FULL_INTERVAL: u32 = 60;
 
@@ -60,7 +66,12 @@ fn save_valid(data: &[u8]) -> bool {
 fn packet(s: &mut TcpStream, kind: u8, epoch: u32, data: &[u8]) -> io::Result<()> {
     s.write_all(&[kind])?;
     s.write_all(&epoch.to_be_bytes())?;
-    write_vec(s, data, if kind == CHECKPOINT { SAVE_LIMIT } else { SNAP_LIMIT })
+    let limit = match kind {
+        CHECKPOINT => SAVE_LIMIT,
+        EVENTS => EVENT_LIMIT,
+        _ => SNAP_LIMIT,
+    };
+    write_vec(s, data, limit)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +93,11 @@ struct Seat {
     acknowledged: u32,
     ready: bool,
     controls: Controls,
+    /// None signals overflow to the writer, which closes only this stream.
+    events: Option<Vec<PresentationEvent>>,
+    /// Only this prefix has a corresponding snapshot. A heartbeat can repeat the
+    /// previous world while the simulation is collecting the next publication.
+    published_events: usize,
     writer: Option<thread::Thread>,
     stream: TcpStream,
 }
@@ -252,10 +268,35 @@ impl Host {
         }
         seat.mode = mode;
         seat.state = Arc::new(snapshot);
+        seat.published_events = seat.events.as_ref().map_or(0, Vec::len);
         if let Some(writer) = &seat.writer {
             writer.unpark();
         }
         Ok(())
+    }
+
+    /// Stage orders for each ready guest. Only publishing that guest's next world
+    /// makes them eligible for delivery, even if a writer wakes up in between.
+    pub fn broadcast(&self, events: &[PresentationEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut server = self.shared.lock().unwrap();
+        for seat in server.seats.iter_mut().filter(|seat| seat.ready) {
+            let Some(queue) = &mut seat.events else { continue };
+            for event in events.iter().filter(|event| event.valid()) {
+                if queue.len() == EVENT_BACKLOG {
+                    // Dropping an arbitrary start or stop could leave a permanent
+                    // effect. End this stalled connection instead of losing order.
+                    seat.events = None;
+                    if let Some(writer) = &seat.writer {
+                        writer.unpark();
+                    }
+                    break;
+                }
+                queue.push(event.clone());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -298,6 +339,10 @@ impl Host {
             s.sent = 0;
             s.acknowledged = 0;
             s.controls = Controls::default();
+            if let Some(events) = &mut s.events {
+                events.clear();
+            }
+            s.published_events = 0;
             s.ready = false;
             if let Some(writer) = &s.writer {
                 writer.unpark();
@@ -349,6 +394,8 @@ fn serve(shared: &Shared, s: &mut TcpStream, key: &str) -> io::Result<()> {
             acknowledged: 0,
             ready: false,
             controls: Controls::default(),
+            events: Some(Vec::new()),
+            published_events: 0,
             writer: None,
             stream: s.try_clone()?,
         });
@@ -470,7 +517,7 @@ fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
     let mut epoch = 0;
     let mut previous: Option<Arc<Snapshot>> = None;
     loop {
-        let (version, save, state, base) = {
+        let (version, save, state, base, events) = {
             let mut server = shared.lock().unwrap();
             let version = server.epoch;
             let save = server.save.clone();
@@ -478,6 +525,10 @@ fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
                 return Ok(());
             };
             seat.writer.get_or_insert_with(thread::current);
+            let pending = seat
+                .events
+                .as_mut()
+                .ok_or_else(|| bad("Presentation backlog exceeded"))?;
             // Bound queued old positions on a slow route. The next send always
             // reads the newest state. No socket work occurs under the mutex.
             if seat.sent - seat.acknowledged >= MAX_IN_FLIGHT {
@@ -487,7 +538,13 @@ fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
             }
             let base = seat.sent;
             seat.sent = base.checked_add(1).ok_or_else(|| bad("Session is too long"))?;
-            (version, save, seat.state.clone(), base)
+            let count = std::mem::take(&mut seat.published_events);
+            let events = if count == pending.len() {
+                std::mem::take(pending)
+            } else {
+                pending.drain(..count).collect()
+            };
+            (version, save, seat.state.clone(), base, events)
         };
         if version != epoch {
             s.set_write_timeout(Some(LOAD_TIMEOUT))?;
@@ -499,6 +556,11 @@ fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
         let (kind, data) = encode_snapshot(previous.as_deref(), &state, base)?;
         packet(s, kind, epoch, &data)?;
         previous = Some(state);
+        // Only world records count toward the delta baseline and acknowledgements.
+        // The socket delivers these batches after their world, before any new epoch.
+        for batch in events.chunks(EVENT_BATCH) {
+            packet(s, EVENTS, epoch, &serde_json::to_vec(batch)?)?;
+        }
         thread::park_timeout(HEARTBEAT);
     }
 }
@@ -509,6 +571,7 @@ struct Remote {
     frames: u32,
     checkpoint: Option<Vec<u8>>,
     world: Option<Arc<Snapshot>>,
+    events: Vec<PresentationEvent>,
     received: Option<Instant>,
     input_epoch: u32,
     frame: Option<Instant>,
@@ -614,18 +677,34 @@ impl Client {
         Ok((client, epoch, save))
     }
 
+    /// World-only consumers discard the associated presentation orders.
     pub fn poll(&self) -> GuestUpdate {
+        self.poll_frame().0
+    }
+
+    /// Take one consistent view. Orders from the next world or checkpoint must
+    /// never be resolved through the object map of an earlier poll.
+    pub fn poll_frame(&self) -> (GuestUpdate, Vec<PresentationEvent>) {
         if !self.live.load(Ordering::Acquire) {
-            return GuestUpdate::Offline;
+            return (GuestUpdate::Offline, Vec::new());
         }
         let mut remote = self.remote.lock().unwrap();
         if let Some(save) = remote.checkpoint.take() {
-            return GuestUpdate::Checkpoint(remote.epoch, save);
+            return (GuestUpdate::Checkpoint(remote.epoch, save), Vec::new());
         }
         if remote.received.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
-            return GuestUpdate::Loading;
+            // A stalled connection can resume without changing epoch. Expire
+            // brief hits while retaining the lifetime of attached effects.
+            remote.events.retain(|event| !event.transient());
+            return (GuestUpdate::Loading, Vec::new());
         }
-        remote.world.clone().map_or(GuestUpdate::Loading, GuestUpdate::World)
+        let Some(world) = remote.world.clone() else {
+            return (GuestUpdate::Loading, Vec::new());
+        };
+        if remote.input_epoch != remote.epoch {
+            remote.events.clear();
+        }
+        (GuestUpdate::World(world), std::mem::take(&mut remote.events))
     }
 
     pub fn submit(&self, epoch: u32, input: Option<Input>) {
@@ -653,6 +732,22 @@ fn read_kind(s: &mut TcpStream) -> io::Result<u8> {
     Ok(kind[0])
 }
 
+fn receive_events(remote: &Mutex<Remote>, epoch: u32, data: &[u8]) -> io::Result<()> {
+    let batch: Vec<PresentationEvent> = serde_json::from_slice(data)?;
+    if batch.is_empty() || batch.len() > EVENT_BATCH || !batch.iter().all(PresentationEvent::valid) {
+        return Err(bad("Invalid presentation batch"));
+    }
+    let mut state = remote.lock().unwrap();
+    if epoch != state.epoch || state.world.is_none() {
+        return Err(bad("Unexpected presentation epoch"));
+    }
+    if state.events.len() + batch.len() > EVENT_BACKLOG {
+        return Err(bad("Presentation backlog exceeded"));
+    }
+    state.events.extend(batch);
+    Ok(())
+}
+
 fn read_world(remote: &Mutex<Remote>, s: &mut TcpStream) -> io::Result<()> {
     loop {
         let kind = read_kind(s)?;
@@ -672,6 +767,7 @@ fn read_world(remote: &Mutex<Remote>, s: &mut TcpStream) -> io::Result<()> {
                     ..Default::default()
                 };
             }
+            EVENTS => receive_events(remote, epoch, &read_vec(s, EVENT_LIMIT)?)?,
             WORLD | COMPRESSED_WORLD | DELTA => {
                 let bytes = read_vec(s, SNAP_LIMIT)?;
                 let snapshot = if kind == DELTA {
@@ -936,6 +1032,120 @@ mod tests {
         (host, invite, port, save)
     }
 
+    fn placement(object: u32) -> PresentationEvent {
+        PresentationEvent::Place { object, row: 123 }
+    }
+
+    #[test]
+    fn presentation_batches_validate_size_epoch_and_events_before_appending() {
+        let remote = Mutex::new(Remote {
+            epoch: 2,
+            world: Some(Arc::default()),
+            ..Remote::default()
+        });
+        let encode = |events: &[PresentationEvent]| serde_json::to_vec(events).unwrap();
+        let data = encode(&[placement(42)]);
+        assert!(receive_events(&remote, 1, &data).is_err());
+        assert!(receive_events(&remote, 2, b"[]").is_err());
+        assert!(receive_events(&remote, 2, &encode(&[placement(42), placement(0)])).is_err());
+        assert!(receive_events(&remote, 2, &encode(&vec![placement(42); EVENT_BATCH + 1])).is_err());
+        assert!(remote.lock().unwrap().events.is_empty());
+        let batch = encode(&vec![placement(42); EVENT_BATCH]);
+        for _ in 0..EVENT_BACKLOG / EVENT_BATCH {
+            receive_events(&remote, 2, &batch).unwrap();
+        }
+        assert!(receive_events(&remote, 2, &data).is_err());
+        assert_eq!(remote.lock().unwrap().events.len(), EVENT_BACKLOG);
+        assert_eq!(remote.lock().unwrap().frames, 0);
+    }
+
+    #[test]
+    fn a_heartbeat_cannot_send_events_before_their_per_guest_publication() {
+        let (host, invite, port, _) = loopback();
+        let (guest, epoch, _) = Client::open(&invite, invite.ip, port).unwrap();
+        guest.submit(epoch, Some(Input::default()));
+        eventually(|| host.inputs().len() == 1);
+        host.broadcast(&[placement(42)]);
+        // After two more heartbeats the stream must have processed any batches
+        // sent after the first. Neither heartbeat includes the new object.
+        let frames = guest.remote.lock().unwrap().frames;
+        eventually(|| guest.remote.lock().unwrap().frames >= frames + 2);
+        let (world, cues) = guest.poll_frame();
+        assert!(matches!(world, GuestUpdate::World(s) if s.world_ms == 0));
+        assert!(cues.is_empty());
+        host.publish_to(
+            1,
+            Snapshot {
+                world_ms: 123,
+                units: vec![Unit {
+                    id: 42,
+                    hp: 10.,
+                    ..Unit::default()
+                }],
+                ..Snapshot::default()
+            },
+        )
+        .unwrap();
+        eventually(|| !guest.remote.lock().unwrap().events.is_empty());
+        let (world, cues) = guest.poll_frame();
+        assert!(matches!(world, GuestUpdate::World(s) if s.world_ms == 123 && s.units[0].id == 42));
+        assert_eq!(cues, [placement(42)]);
+        assert!(guest.poll_frame().1.is_empty());
+    }
+
+    #[test]
+    fn ordered_events_are_delivered_once_only_to_ready_peers_and_reset_on_checkpoint() {
+        let (host, invite, port, save) = loopback();
+        let (guest, epoch, _) = Client::open(&invite, invite.ip, port).unwrap();
+        let (loading, _, _) = Client::open(&invite, invite.ip, port).unwrap();
+        guest.submit(epoch, Some(Input::default()));
+        eventually(|| host.inputs().len() == 1);
+        let expected: Vec<_> = (1..=EVENT_BATCH as u32 + 3).map(placement).collect();
+        host.broadcast(&expected[..2]);
+        host.broadcast(&expected[2..]);
+        host.publish(&Snapshot::default()).unwrap();
+        eventually(|| guest.remote.lock().unwrap().events.len() == expected.len());
+        assert_eq!(guest.poll_frame().1, expected);
+        assert!(guest.poll_frame().1.is_empty());
+        loading.submit(epoch, Some(Input::default()));
+        eventually(|| host.inputs().len() == 2);
+        host.broadcast(&[placement(77)]);
+        host.publish_to(2, Snapshot::default()).unwrap();
+        eventually(|| !loading.remote.lock().unwrap().events.is_empty());
+        assert_eq!(loading.poll_frame().1, [placement(77)]);
+        assert!(guest.poll_frame().1.is_empty());
+        host.publish_to(1, Snapshot::default()).unwrap();
+        eventually(|| !guest.remote.lock().unwrap().events.is_empty());
+        host.broadcast(&[placement(78)]);
+        host.checkpoint(save).unwrap();
+        eventually(|| matches!(guest.poll(), GuestUpdate::Checkpoint(2, _)));
+        guest.submit(2, Some(Input::default()));
+        eventually(|| matches!(host.inputs().as_slice(), [(1, _)]));
+        host.broadcast(&[placement(79)]);
+        host.publish_to(1, Snapshot::default()).unwrap();
+        eventually(|| !guest.remote.lock().unwrap().events.is_empty());
+        assert_eq!(guest.poll_frame().1, [placement(79)]);
+    }
+
+    #[test]
+    fn full_presentation_queue_disconnects_only_the_stalled_peer() {
+        let (host, invite, port, _) = loopback();
+        let (slow, epoch, _) = Client::open(&invite, invite.ip, port).unwrap();
+        let (healthy, _, _) = Client::open(&invite, invite.ip, port).unwrap();
+        slow.submit(epoch, Some(Input::default()));
+        eventually(|| host.inputs().len() == 1);
+        // Fill the entire queue atomically, before the second guest finishes loading.
+        host.broadcast(&vec![placement(42); EVENT_BACKLOG + 1]);
+        eventually(|| matches!(slow.poll(), GuestUpdate::Offline));
+        healthy.submit(epoch, Some(Input::default()));
+        eventually(|| matches!(host.inputs().as_slice(), [(2, _)]));
+        host.broadcast(&[placement(99)]);
+        host.publish_to(2, Snapshot::default()).unwrap();
+        eventually(|| !healthy.remote.lock().unwrap().events.is_empty());
+        assert_eq!(healthy.poll_frame().1, [placement(99)]);
+        assert_eq!(host.player_number(2), Some(3));
+    }
+
     #[test]
     fn three_guests_receive_their_own_actor_and_send_independent_orders() {
         let (host, invite, port, mut save) = loopback();
@@ -1044,20 +1254,29 @@ mod tests {
         });
         let (healthy, _, _) = Client::open(&invite, invite.ip, port).unwrap();
         assert_eq!(healthy.player_number(), 3);
+        // The slow peer is ready, but acknowledges no world frames yet.
+        acknowledge(&mut slow, 1, 0);
+        eventually(|| matches!(host.inputs().as_slice(), [(1, _)]));
+        let mut events = Vec::new();
         for tick in 2..=i64::from(MAX_IN_FLIGHT) + 2 {
+            let event = placement(tick as u32);
+            host.broadcast(std::slice::from_ref(&event));
+            events.push(event);
             host.publish_to(1, frame(tick)).unwrap();
             host.publish_to(2, frame(100 + tick)).unwrap();
             eventually(|| matches!(healthy.poll(), GuestUpdate::World(s) if s.world_ms == 100 + tick));
         }
         assert_eq!(remote.lock().unwrap().frames, MAX_IN_FLIGHT);
+        assert!(remote.lock().unwrap().events.is_empty());
         // Free just one slot. The next delta must skip every superseded intermediate frame.
-        acknowledge(&mut slow, 1, 1);
-        eventually(|| remote.lock().unwrap().frames == MAX_IN_FLIGHT + 1);
+        acknowledge(&mut slow, 2, 1);
+        eventually(|| remote.lock().unwrap().events == events);
+        assert_eq!(remote.lock().unwrap().frames, MAX_IN_FLIGHT + 1);
         let latest = remote.lock().unwrap().world.clone().unwrap();
         assert_eq!(latest.world_ms, i64::from(MAX_IN_FLIGHT) + 2);
 
         // An acknowledgement ahead of the stream must close only this connection.
-        acknowledge(&mut slow, 2, MAX_IN_FLIGHT + 2);
+        acknowledge(&mut slow, 3, MAX_IN_FLIGHT + 2);
         eventually(|| host.player_number(1).is_none());
         assert!(receiver.join().unwrap().is_err());
         let (replacement, epoch, data) = Client::open(&invite, invite.ip, port).unwrap();

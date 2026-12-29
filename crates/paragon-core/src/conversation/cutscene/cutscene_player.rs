@@ -147,6 +147,15 @@ impl CutscenePlayer {
         self.clock.time()
     }
 
+    /// Recover from a host skip or a late arrival via the native seek path. A
+    /// repeated or delayed clock sample never replays sounds or rewinds a cut.
+    #[cfg(feature = "coop")]
+    pub fn sync_playhead(&mut self, seconds: f32) {
+        if seconds.is_finite() && seconds > self.clock.seconds() + 0.25 && !self.clock.has_ended() {
+            self.clock.seek_to_next_skip_marker(&[seconds.min(self.run_time)]);
+        }
+    }
+
     pub fn run_time(&self) -> f32 {
         self.run_time
     }

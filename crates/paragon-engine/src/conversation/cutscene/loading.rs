@@ -113,6 +113,37 @@ pub(crate) fn load(
     }
 }
 
+#[cfg(all(feature = "coop", feature = "gui"))]
+pub(crate) fn present_cut(world: &mut World, stem: &str) {
+    let Some(install) = Install::of(world) else { return };
+    match read_cut(&install, stem) {
+        Ok(cut) => {
+            let mut queue = CommandQueue::default();
+            bind_requested(world, stem.to_owned(), vec![], cut, &mut queue);
+            queue.apply(world);
+        }
+        Err(e) => warn!("Cannot present {stem}: {e}"),
+    }
+}
+
+#[cfg(all(feature = "coop", feature = "gui"))]
+pub(crate) fn release_presented_cut(world: &mut World) {
+    let Some(playing) = world.resource_mut::<Cutscenes>().playing.take() else {
+        return;
+    };
+    let mut later = CommandQueue::default();
+    release(
+        &mut later,
+        playing,
+        seam::rules_mut(world),
+        None,
+        Some(&mut |w, id, row| {
+            w.with_installed_tables(|game| scene_objects::release_look_at(game, id, row));
+        }),
+    );
+    later.apply(world);
+}
+
 /// Bind the accepted cut. Core's bind can run scripts.
 fn bind_requested(world: &mut World, stem: String, pairs: Vec<(String, u32)>, cut: Cutscene, later: &mut CommandQueue) {
     info!(
@@ -139,6 +170,21 @@ fn bind_requested(world: &mut World, stem: String, pairs: Vec<(String, u32)>, cu
     // at 0x0066D4CC) once the player is built; a script's cut has no owner (-1, the constructors 0x007E26E0 and
     // 0x007E2A70).
     let ids = world.entity_allocator().build_remote_allocator();
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if world.contains_resource::<crate::coop::scene::Playback>() {
+        bind(
+            later,
+            &ids,
+            &mut playing,
+            seam::rules_mut(world),
+            &mut crate::coop::scene::Presentation,
+            &[],
+            &drawn,
+            None,
+        );
+        world.resource_mut::<Cutscenes>().playing = Some(playing);
+        return;
+    }
     seam::with_scripts(world, |state, install, cache, talks| {
         let names: Vec<&str> = playing.cut.actors.iter().map(|a| a.name.as_str()).collect();
         let mut paired = vec![rules::player::Paired::default(); names.len()];

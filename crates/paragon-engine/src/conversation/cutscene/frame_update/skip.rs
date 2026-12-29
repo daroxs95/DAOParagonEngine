@@ -20,6 +20,7 @@ pub(in crate::conversation::cutscene) struct SkipKeys<'w, 's> {
 /// line skip that offers replies needs an exclusive command, because availability conditions can run scripts.
 pub(in crate::conversation::cutscene) fn skip(
     mut commands: Commands,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
     frame: Option<SkipKeys>,
     cutscenes: Option<ResMut<Cutscenes>>,
     dialogue: Option<Res<Dialogue>>,
@@ -41,6 +42,10 @@ pub(in crate::conversation::cutscene) fn skip(
     let Some(playing) = cutscenes.playing.as_ref() else {
         return;
     };
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if playback.is_some() {
+        return;
+    }
     let line = playing.line.is_some();
     // A line's cut is played by the conversation, whose Skip it is: with none there is no Skip to take.
     if line && dialogue.is_none() {

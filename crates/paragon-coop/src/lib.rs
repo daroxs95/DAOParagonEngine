@@ -3,10 +3,12 @@
 
 mod delta;
 pub mod launch;
+mod presentation;
+pub use presentation::PresentationEvent;
 mod snapshot;
 mod transport;
 
-pub use snapshot::{DialogueView, Prop, Snapshot, Unit};
+pub use snapshot::{DialogueView, Prop, Scene, SceneCut, SceneIdentity, Snapshot, Unit};
 pub use transport::{Client, GuestUpdate, Host, LobbyReservation};
 
 use serde::{Deserialize, Serialize};

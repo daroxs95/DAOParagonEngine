@@ -19,7 +19,12 @@ const ANIMATION: u8 = 32;
 const SPEED: u8 = 64;
 
 fn status(u: &Unit) -> u8 {
-    u.dead as u8 | (u.fighting as u8) << 1 | (u.armed[0] as u8) << 2 | (u.armed[1] as u8) << 3 | (u.moving as u8) << 4
+    u.dead as u8
+        | (u.fighting as u8) << 1
+        | (u.armed[0] as u8) << 2
+        | (u.armed[1] as u8) << 3
+        | (u.moving as u8) << 4
+        | (u.transition as u8) << 5
 }
 
 fn unit(out: &mut Vec<u8>, old: &Unit, new: &Unit) -> Option<bool> {
@@ -109,6 +114,7 @@ pub(crate) fn encode(previous: &Snapshot, next: &Snapshot, base: u32) -> Option<
         || previous.area != next.area
         || previous.area_tag != next.area_tag
         || previous.dialogue != next.dialogue
+        || previous.scene != next.scene
         || !previous.valid()
         || !next.valid()
     {
@@ -223,13 +229,14 @@ impl Reader<'_> {
         }
         if mask & STATUS != 0 {
             let bits = self.byte()?;
-            if bits > 31 {
+            if bits > 63 {
                 return Err(invalid());
             }
             u.dead = bits & 1 != 0;
             u.fighting = bits & 2 != 0;
             u.armed = [bits & 4 != 0, bits & 8 != 0];
             u.moving = bits & 16 != 0;
+            u.transition = bits & 32 != 0;
         }
         if mask & TARGET != 0 {
             u.target = match self.byte()? {
@@ -412,6 +419,26 @@ mod tests {
         round_trip(&b, &a);
         for end in 0..bytes.len() {
             assert!(decode(&a, &bytes[..end], 19).is_err());
+        }
+    }
+
+    #[test]
+    fn movement_transitions_are_distinct_from_actions_and_cannot_replace_idle_or_death() {
+        let mut a = frame();
+        a.units[0].action = 74;
+        let mut b = a.clone();
+        b.units[0].transition = true;
+        let mut bytes = round_trip(&a, &b);
+        round_trip(&b, &a);
+        assert_eq!(bytes.len(), HEADER + 6);
+        bytes[HEADER + 5] |= 64;
+        assert!(decode(&a, &bytes, 19).is_err());
+        b.units[0].dead = true;
+        assert!(!b.valid());
+        b.units[0].dead = false;
+        for action in [0, 1] {
+            b.units[0].action = action;
+            assert!(!b.valid());
         }
     }
 

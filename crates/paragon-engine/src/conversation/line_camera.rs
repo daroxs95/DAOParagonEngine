@@ -28,6 +28,7 @@ pub struct LodOrigin(pub Option<(String, u32, Vec3)>);
 /// conversation, `GetHeroCreature` 0x0068CFA0), and whether the speaker is a creature (the cast, slot 4). None where
 /// the app has no rules' world.
 pub(crate) fn shot_parties(
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
     party: Option<Res<PartyData>>,
     hero: Option<Res<ActiveHero>>,
     table: Option<Res<Objects>>,
@@ -44,6 +45,8 @@ pub(crate) fn shot_parties(
         hero.0,
         paragon_core::scripting::value::OBJECT_INVALID,
     );
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    let partner = playback.as_deref().and_then(|p| p.partner).unwrap_or(partner);
     let creature = dialogue
         .speaker()
         .and_then(|speaker| table.entity(speaker))

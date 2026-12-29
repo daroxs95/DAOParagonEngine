@@ -8,10 +8,21 @@ use paragon_core::gui::full_screen::Screen;
 use std::time::Instant;
 
 pub(super) fn install(app: &mut App, mode: &Mode) {
-    if !app.world().contains_resource::<SharedTree>()
-        || Settings::in_world(app.world()).startup.screenshot.is_none()
-        || std::env::var("PARAGON_COOP_TEST_INPUT").as_deref() != Ok("1")
+    let settings = Settings::in_world(app.world());
+    if !app.world().contains_resource::<SharedTree>() || settings.startup.screenshot.is_none() {
+        return;
+    }
+    let input = std::env::var("PARAGON_COOP_TEST_INPUT");
+    if input.as_deref() == Ok("0")
+        && matches!(mode, Mode::Guest(..))
+        && std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("scene")
+        && std::env::var("PARAGON_COOP_PAIR").as_deref() != Ok("1")
+        && super::scratch(settings).is_ok()
     {
+        app.add_systems(Last, capture_scene);
+        return;
+    }
+    if input.as_deref() != Ok("1") {
         return;
     }
     if matches!(mode, Mode::Solo) && std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("join") {
@@ -105,6 +116,88 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
             });
         }
     }
+}
+
+#[derive(Default)]
+struct SceneStills {
+    before: bool,
+    began: Option<Instant>,
+    shots: u8,
+    ended: Option<Instant>,
+    after: bool,
+}
+
+/// A separate client drives the interaction. Observe only the rendered guest,
+/// after the frame's native camera and cutscene systems have run.
+fn capture_scene(world: &mut World, mut stills: Local<SceneStills>) {
+    use crate::camera::{CameraDriver, GameCamera};
+    use crate::conversation::{cutscene::Cutscenes, dialogue::Dialogue};
+    use paragon_core::game::party::selection;
+
+    if stills.after {
+        return;
+    }
+    let Some(camera) = world.get_resource::<GameCamera>() else {
+        return;
+    };
+    let label = if world.contains_resource::<super::scene::Playback>() {
+        stills.ended = None;
+        let ms = stills.began.get_or_insert_with(Instant::now).elapsed().as_millis();
+        match stills.shots {
+            0 if ms >= 300 => {
+                stills.shots = 1;
+                "scene1"
+            }
+            1 if ms >= 1100 => {
+                stills.shots = 2;
+                "scene2"
+            }
+            _ => return,
+        }
+    } else {
+        if !super::in_play(world) || !camera.is_placed() {
+            return;
+        }
+        let rules = super::rules::rules(world);
+        let actor = selection::controlled(rules.party_state());
+        if rules.paused() || super::replica::host_id(world, actor).is_none() {
+            return;
+        }
+        if stills.began.is_some() {
+            if stills.ended.get_or_insert_with(Instant::now).elapsed().as_millis() < 500 {
+                return;
+            }
+            stills.after = true;
+            "after"
+        } else if !stills.before {
+            stills.before = true;
+            "before"
+        } else {
+            return;
+        }
+    };
+    let Some((path, _)) = &Settings::in_world(world).startup.screenshot else {
+        return;
+    };
+    let path = std::path::Path::new(path);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let output = path.with_file_name(format!("{stem}-{label}.png"));
+    let driver = world.get_resource::<CameraDriver>();
+    let cut = world.get_resource::<Cutscenes>().and_then(|c| c.playing.as_ref());
+    let speaker = world.get_resource::<Dialogue>().and_then(Dialogue::speaker);
+    eprintln!(
+        "NATIVE guest {label} driver={driver:?} placed={} eye={:?} heading={:.3} pitch={:.3} fov={:.2} cut={:?} time={:?} speaker={speaker:?}",
+        camera.is_placed(),
+        camera.eye(),
+        camera.heading(),
+        camera.pitch(),
+        camera.fov_degrees(),
+        cut.map(|c| &c.name),
+        cut.map(|c| c.player.time()),
+    );
+    world.spawn(Screenshot::primary_window()).observe(save_to_disk(output));
 }
 
 /// Simulate a pick near the actor on the loaded area's own collision and walk grid.

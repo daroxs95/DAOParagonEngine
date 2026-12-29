@@ -53,7 +53,16 @@ fn step_cut(world: &mut World, mut later: Local<CommandQueue>) {
     if world.contains_resource::<crate::world::level::AreaToShow>()
         && let Some(mut playing) = world.resource_mut::<Cutscenes>().playing.take()
     {
-        if update_with(world, &mut playing, &mut later, dt) && playing.line.is_none() {
+        #[cfg(all(feature = "coop", feature = "gui"))]
+        let remote = world.get_resource::<crate::coop::scene::Playback>().is_some_and(|p| {
+            playing.player.sync_playhead(p.seconds);
+            true
+        });
+        #[cfg(not(all(feature = "coop", feature = "gui")))]
+        let remote = false;
+        // A guest holds the last shot until the host ends it. Only the authoritative
+        // controller may finish a mode or execute the end script.
+        if update_with(world, &mut playing, &mut later, dt) && playing.line.is_none() && !remote {
             finish(&mut later, playing, world);
         } else {
             world.resource_mut::<Cutscenes>().playing = Some(playing);

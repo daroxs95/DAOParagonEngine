@@ -8,6 +8,19 @@ use crate::game_modes::staging::{self, EntryStep, LineTimer, Lockout};
 use crate::scripting::value::OBJECT_INVALID;
 
 impl Screen {
+    fn begin_line(&mut self, line: u32, speaker: u32, presentation: LinePresentation, cut: bool) {
+        self.presentation = presentation;
+        self.shown = Some(line);
+        self.speaker = speaker;
+        self.cut = if cut && !self.forced {
+            LineCut::Pending
+        } else {
+            LineCut::Ordinary
+        };
+        self.unvoiced = true;
+        self.timer_pending = true;
+    }
+
     /// ShowLine sets NPCLine itself for slides and ordinary lines (including a failed cut load).
     fn show_file_text(&mut self, world: &crate::world::World, conversation: &Conversation, line: u32) {
         let file = conversation.file();
@@ -152,16 +165,12 @@ pub(in crate::conversation) fn show_line(
     let has_cut = conversation.file().line(line).is_some_and(|l| l.cutscene && !l.skip);
     let name = speaker_name_strref(talk.world, speaker);
     talk.world.plots_mut().journal.add_conversation_line(name, text);
-    screen.presentation.0 = screen.presentation.0.wrapping_add(1);
-    screen.shown = Some(line);
-    screen.cut = if has_cut && !screen.forced {
-        LineCut::Pending
-    } else {
-        LineCut::Ordinary
-    };
-    screen.speaker = speaker;
-    screen.unvoiced = true;
-    screen.timer_pending = true;
+    screen.begin_line(
+        line,
+        speaker,
+        LinePresentation(screen.presentation.0.wrapping_add(1)),
+        has_cut,
+    );
     if screen.cut == LineCut::Ordinary {
         screen.show_file_text(talk.world, conversation, line);
     } else {
@@ -205,6 +214,40 @@ fn stage_ordinary(screen: &mut Screen, talk: &mut Talk<'_>, conversation: &mut C
 }
 
 impl DialogueMode {
+    /// Apply a host-selected ShowLine at the presentation boundary. This operation
+    /// cannot run the dialogue walk, touch the journal or evaluate a reply.
+    #[cfg(feature = "coop")]
+    pub fn present_line(
+        &mut self,
+        file: std::sync::Arc<crate::conversation::file::ConversationFile>,
+        owner: u32,
+        other: u32,
+        speaker: u32,
+        line: u32,
+        serial: u64,
+        slideshow: bool,
+    ) -> bool {
+        let Some(source) = file.line(line) else { return false };
+        let cut = source.cutscene && !source.skip;
+        if self
+            .conversation
+            .as_ref()
+            .is_none_or(|c| c.owner() != owner || c.other() != other || c.file().name != file.name)
+        {
+            self.conversation = Some(Conversation::open(file.clone(), owner, other));
+        }
+        self.screen.reset();
+        self.screen.forced = slideshow;
+        self.screen.npc_text = (file.text(line), file.inline_text(line).map(str::to_owned));
+        self.screen.begin_line(line, speaker, LinePresentation(serial), cut);
+        true
+    }
+
+    #[cfg(feature = "coop")]
+    pub fn present_without_cut(&mut self) {
+        self.screen.cut = LineCut::Ordinary;
+    }
+
     /// The line shown (+0x174).
     pub fn shown_line(&self) -> Option<u32> {
         self.conversation.as_ref().and(self.screen.shown)

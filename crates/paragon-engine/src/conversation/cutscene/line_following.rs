@@ -135,6 +135,19 @@ fn restore_participants(world: &mut World, participants: Option<Participants>) {
     }
 }
 
+fn with_scene_scripts(
+    world: &mut World,
+    f: impl FnOnce(&mut paragon_core::world::World, &mut dyn paragon_core::conversation::Scripts),
+) {
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if world.contains_resource::<crate::coop::scene::Playback>() {
+        return f(seam::rules_mut(world), &mut crate::coop::scene::Presentation);
+    }
+    seam::with_scripts(world, |state, install, cache, talks| {
+        f(state, &mut Installed { install, cache, talks });
+    });
+}
+
 fn follow_with(world: &mut World, later: &mut CommandQueue) {
     let Some(speaker) = world.resource::<Dialogue>().speaker() else {
         return;
@@ -152,17 +165,16 @@ fn follow_with(world: &mut World, later: &mut CommandQueue) {
             let mut participants = take_participants(world);
             let owner_tag = [("OWNER".to_owned(), owner)];
             let ids = world.entity_allocator().build_remote_allocator();
-            seam::with_scripts(world, |state, install, cache, talks| {
-                let mut scripts = Installed { install, cache, talks };
+            with_scene_scripts(world, |state, scripts| {
                 if !released.is_empty() {
-                    release_effects(state, &mut scripts, &released);
+                    release_effects(state, scripts, &released);
                 }
                 bind(
                     later,
                     &ids,
                     &mut playing,
                     state,
-                    &mut scripts,
+                    scripts,
                     &owner_tag,
                     &drawn,
                     participants.as_mut(),
@@ -173,14 +185,19 @@ fn follow_with(world: &mut World, later: &mut CommandQueue) {
             world.resource_mut::<Cutscenes>().playing = Some(*playing);
         }
         Some(StagedLine::FailedCut) => {
+            #[cfg(all(feature = "coop", feature = "gui"))]
+            if world.contains_resource::<crate::coop::scene::Playback>() {
+                world.resource_mut::<Dialogue>().mode.present_without_cut();
+                return;
+            }
             crate::conversation::mode_host::with_dialogue_mode(world, |mode, world| {
                 crate::conversation::dialogue::rules_host::talk(world, |talk| mode.line_cut_failed(talk));
             });
         }
         Some(StagedLine::Speakers { released, erased }) => {
             if !released.is_empty() {
-                seam::with_scripts(world, |state, install, cache, talks| {
-                    release_effects(state, &mut Installed { install, cache, talks }, &released);
+                with_scene_scripts(world, |state, scripts| {
+                    release_effects(state, scripts, &released);
                 });
             }
             for id in erased {
@@ -238,6 +255,13 @@ fn stage_line(
                     hero,
                     speaker_place,
                 );
+                #[cfg(all(feature = "coop", feature = "gui"))]
+                let set_stage = match context.playback.as_deref().and_then(|p| p.cut.as_ref()) {
+                    Some(cut) => cut
+                        .staged
+                        .then(|| (Vec3::from_array(cut.at), Quat::from_array(cut.turn))),
+                    None => set_stage,
+                };
                 // The player's constructor leaves the identity where the stage was not set (0x007E27A7).
                 let stage = set_stage.unwrap_or((Vec3::ZERO, Quat::IDENTITY));
                 let name = if cut_name.is_empty() {
@@ -253,6 +277,10 @@ fn stage_line(
                 );
                 let mut playing = Playing::of_line(name, cut, stage, Some(key), at_speaker);
                 playing.incoming = dialogue.camera_offset();
+                #[cfg(all(feature = "coop", feature = "gui"))]
+                if let Some(cut) = context.playback.as_deref().and_then(|p| p.cut.as_ref()) {
+                    playing.incoming = Vec3::from_array(cut.offset);
+                }
                 playing.offset = playing.incoming;
                 playing.no_voice = line.no_vo_in_game.unwrap_or(0) != 0;
                 dialogue
@@ -293,6 +321,8 @@ fn stage_line(
         context.hero.0,
         paragon_core::scripting::value::OBJECT_INVALID,
     );
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    let partner = context.playback.as_deref().and_then(|p| p.partner).unwrap_or(partner);
     // ShowLine keeps walkers out of the box around the speaker and the camera partner.
     if let (Some(speaker), Some(partner)) = (context.position(speaker), context.position(partner)) {
         state.keep_out.around(speaker, partner);
@@ -318,6 +348,8 @@ fn stage_line(
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct StageContext<'w, 's> {
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    playback: Option<Res<'w, crate::coop::scene::Playback>>,
     install: Res<'w, Install>,
     area: Res<'w, AreaToShow>,
     party: Res<'w, PartyData>,
@@ -363,11 +395,16 @@ fn show_line_cut(state: &mut ConversationState, playing: &Playing) {
 /// Offering the replies can execute their NSS conditions.
 pub(crate) fn hold_replies(
     mut commands: Commands,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
     time: Option<Res<Time<crate::frame::Frame>>>,
     cutscenes: Option<ResMut<Cutscenes>>,
     dialogue: Option<Res<Dialogue>>,
     held: Option<ResMut<RepliesHeld>>,
 ) {
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if playback.is_some() {
+        return;
+    }
     let (Some(time), Some(mut cutscenes), Some(dialogue)) = (time, cutscenes, dialogue) else {
         return;
     };

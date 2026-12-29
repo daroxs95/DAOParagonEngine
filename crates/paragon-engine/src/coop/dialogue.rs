@@ -315,6 +315,18 @@ fn annotate(line: &mut ConversationView, view: &DialogueView) {
 
 /// Override only the movie's mode. The local world must stay a paused replica.
 pub(crate) fn show(world: &World, tree: &mut Tree, mut local: Option<ConversationView>) {
+    if world
+        .get_resource::<super::scene::Playback>()
+        .is_some_and(|p| p.script_cut)
+        && tree.game_mode.is_explore_or_combat()
+        && !tree.loading_up
+        && !tree.any_screen()
+    {
+        tree.game_mode = GameMode::Cutscene;
+        tree.hud = Hud::Down;
+        tree.conversation = None;
+        return;
+    }
     let Some(guest) = world
         .get_resource::<GuestDialogue>()
         .filter(|_| tree.game_mode.is_explore_or_combat() && !tree.loading_up && !tree.any_screen())
@@ -336,10 +348,10 @@ pub(crate) fn show(world: &World, tree: &mut Tree, mut local: Option<Conversatio
     let mut shown = ConversationView {
         line: view.line.clone(),
         responses: view.replies.iter().map(|text| (text.clone(), 0)).collect(),
-        // There is no guest voice track. Always show the NPC's text.
+        // Keep the host text visible even if a local language bank is missing.
         has_voice: false,
         voice_over: true,
-        ..default()
+        ..local.unwrap_or_default()
     };
     annotate(&mut shown, view);
     if tree.conversation.as_ref() != Some(&shown) {

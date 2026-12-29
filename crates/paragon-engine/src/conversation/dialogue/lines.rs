@@ -8,6 +8,8 @@ use crate::conversation::dialogue::open_conversation::{Dialogue, RepliesHeld};
 use crate::conversation::dialogue::rules_host::talk;
 use crate::conversation::dialogue::talks::Talks;
 use crate::conversation::mode_host::{with_ambient, with_dialogue_mode};
+#[cfg(all(feature = "coop", feature = "gui"))]
+use crate::coop::scene::Playback;
 use crate::input::KeyMessage;
 use crate::scripting::ScriptCache;
 use bevy::ecs::system::SystemParam;
@@ -27,7 +29,15 @@ pub(super) fn voice_began(
     mut dialogue: ResMut<Dialogue>,
     time: Option<Res<Time<crate::frame::Frame>>>,
     voices: Option<Res<crate::audio::VoiceQueue>>,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<Playback>>,
 ) {
+    // The host owns the line timer. Consume guest audio events so they cannot
+    // advance a later local conversation after the remote scene is gone.
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if playback.is_some() {
+        began.clear();
+        return;
+    }
     // A cut owns its slot. An ordinary line follows the model (0x0068DDD0),
     // including a forced cry that replaced its event during face pre-roll.
     let mode = &dialogue.mode;
@@ -54,7 +64,16 @@ pub(super) fn voice_began(
 }
 
 /// A sample can exist while its event fails to resolve. In that case VoiceBegan will never arrive.
-pub(super) fn voice_refused(mut answers: MessageReader<crate::audio::VoiceAnswered>, mut commands: Commands) {
+pub(super) fn voice_refused(
+    mut answers: MessageReader<crate::audio::VoiceAnswered>,
+    mut commands: Commands,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<Playback>>,
+) {
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if playback.is_some() {
+        answers.clear();
+        return;
+    }
     for answer in answers.read() {
         if !answer.started
             && answer.speak.slot == VoiceSlot::Conversation
@@ -79,6 +98,8 @@ pub(super) struct Choice<'w> {
     input: ResMut<'w, DialogueInput>,
     #[cfg(all(feature = "coop", feature = "gui"))]
     host: Option<ResMut<'w, crate::coop::Hosting>>,
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    playback: Option<Res<'w, Playback>>,
     time: Res<'w, Time<crate::frame::Frame>>,
     held: Res<'w, RepliesHeld>,
     cuts: Option<Res<'w, crate::conversation::cutscene::Cutscenes>>,
@@ -92,6 +113,14 @@ pub(super) fn choose(keys: Option<MessageReader<KeyMessage>>, choice: Option<Cho
     let (Some(mut keys), Some(mut choice)) = (keys, choice) else {
         return;
     };
+    // Guest selections travel to the host via the co-op movie and key handlers.
+    // Never let a local skip, reply or timer run the conversation a second time.
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if choice.playback.is_some() {
+        keys.clear();
+        choice.input.0 = None;
+        return;
+    }
     // This frame's keys, read whatever happens below: a message left unread would be taken a frame late.
     let (mut skipped, mut response) = (false, None);
     for m in keys.read() {
@@ -234,7 +263,12 @@ struct Voiced {
 /// `TakeReply` 0x0068D8F0 and `ShowLine`'s head): for a staged line with no cut whose speaker exists, its gesture
 /// (0x0068E973) and its voice (0x0068E8EF), and the line's length from it told to the mode; a line's cut has its own
 /// voice (cutscene.rs).
-pub(super) fn voice_line(mut commands: Commands, scene: Option<VoiceScene>, dialogue: Option<ResMut<Dialogue>>) {
+pub(super) fn voice_line(
+    mut commands: Commands,
+    scene: Option<VoiceScene>,
+    dialogue: Option<ResMut<Dialogue>>,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<Playback>>,
+) {
     let (Some(mut scene), Some(mut dialogue)) = (scene, dialogue) else {
         return;
     };
@@ -242,6 +276,13 @@ pub(super) fn voice_line(mut commands: Commands, scene: Option<VoiceScene>, dial
     let Some(v) = voice_of_line(&mut scene, dialogue.reborrow(), &mut out) else {
         return;
     };
+    // Use the ordinary gesture, voice bank and FaceFX path exactly once for
+    // the host's line. Offering replies here would execute conditions twice.
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if playback.is_some() {
+        commands.run_system_cached_with(write_voice, out);
+        return;
+    }
     // A line's new timer can offer replies immediately, running their conditions before the audio messages.
     commands.queue(move |world: &mut World| {
         if !crate::scripting::rules::ScriptResources::available(world) {
@@ -261,6 +302,15 @@ pub(super) fn voice_line(mut commands: Commands, scene: Option<VoiceScene>, dial
         });
     });
     commands.run_system_cached_with(write_voice, out);
+}
+
+/// Stop the playing or queued voice and its face when a guest leaves a line.
+/// A separate slot owns each cutscene actor and each ambient bark.
+#[cfg(all(feature = "coop", feature = "gui"))]
+pub(crate) fn stop_remote_line(world: &mut World) {
+    if let Some(mut hush) = world.get_resource_mut::<Messages<crate::audio::Hush>>() {
+        hush.write(crate::audio::Hush(VoiceSlot::Conversation));
+    }
 }
 
 fn write_voice(
@@ -361,6 +411,70 @@ mod tests {
     use crate::conversation::dialogue::DialoguePlugin;
     use crate::conversation::dialogue::starting::{entry_acts, start};
     use crate::conversation::schedule_order::{id_of, order_of};
+
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    #[test]
+    fn remote_line_plays_its_native_gesture_and_voice_once_without_advancing_the_local_dialogue() {
+        use crate::audio::{Hush, Pcm, Tone};
+        use paragon_core::conversation::file::{ConversationFile, FileLine};
+        use std::sync::Arc;
+
+        let mut app = App::new();
+        let hero = paragon_core::world::World::install(app.world_mut()).hero();
+        let file = Arc::new(ConversationFile {
+            name: "test".into(),
+            voice_bank: "test".into(),
+            lines: vec![Some(FileLine {
+                text: 42,
+                animation: Some(23),
+                ..default()
+            })],
+            ..default()
+        });
+        let mut dialogue = Dialogue::default();
+        assert!(dialogue.mode.present_line(file, hero, hero, hero, 0, 1, false));
+        app.insert_resource(dialogue)
+            .insert_resource(crate::world::level::Install(crate::test_support::empty_install()))
+            .insert_resource(Voices(Arc::new(Tone(Pcm::tone(330., 0.1, 8_000)))))
+            .init_resource::<Playback>()
+            .init_resource::<ScriptCache>()
+            .init_resource::<Talks>()
+            .init_resource::<Barks>()
+            .init_resource::<DialogueInput>()
+            .init_resource::<RepliesHeld>()
+            .init_resource::<Time<crate::frame::Frame>>()
+            .add_message::<KeyMessage>()
+            .add_message::<Speak>()
+            .add_message::<Hush>()
+            .add_message::<RowPlay>()
+            .add_systems(Update, (choose, voice_line).chain());
+
+        app.world_mut().write_message(KeyMessage::SkipDialog);
+        app.world_mut().resource_mut::<DialogueInput>().0 = Some(1);
+        app.update();
+        let world = app.world_mut();
+        assert!(world.resource::<DialogueInput>().0.is_none());
+        let mode = &world.resource::<Dialogue>().mode;
+        assert_eq!(mode.shown_line(), Some(0));
+        assert!(!mode.has_line_to_voice() && !mode.waiting_for_voice());
+        let voices: Vec<_> = world.resource_mut::<Messages<Speak>>().drain().collect();
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].slot, VoiceSlot::Conversation);
+        assert_eq!(voices[0].speaker, Some(hero));
+        assert_eq!(voices[0].clip.line, "42_m");
+        let gestures: Vec<_> = world.resource_mut::<Messages<RowPlay>>().drain().collect();
+        assert_eq!(gestures.len(), 1);
+        assert_eq!((gestures[0].object, gestures[0].row), (hero, 23));
+        app.update();
+        let world = app.world_mut();
+        assert!(world.resource::<Messages<Speak>>().is_empty());
+        assert!(world.resource::<Messages<RowPlay>>().is_empty());
+        stop_remote_line(world);
+        assert_eq!(
+            world.resource_mut::<Messages<Hush>>().drain().next().unwrap().0,
+            VoiceSlot::Conversation
+        );
+    }
 
     /// `GameModeController::Update` (0x00641F90) switches modes (0x00641F9A), then runs the client pass and
     /// `World_Update`, then the mode's update (0x00641FEA): the dialogue's request is filed before the world's frame,

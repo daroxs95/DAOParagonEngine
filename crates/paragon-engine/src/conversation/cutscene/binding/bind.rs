@@ -33,6 +33,21 @@ pub(in super::super) fn bind(
     // Crust actors (`Actor::Bind` 0x007E38C0..0x007E38F7) reference another actor by id, which may appear later in
     // `bind_order`, so resolve their parent entities once all other actors have been bound.
     let mut pending_crusts: Vec<(usize, String, f32, u32)> = Vec::new();
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if let Some(cut) = world
+        .ecs()
+        .get_resource::<crate::coop::scene::Playback>()
+        .and_then(|p| p.cut.as_ref())
+    {
+        // Bind exactly the same party members even if the guest is controlling a
+        // different character. Resolve all model data from the installed cut.
+        playing.paired.resize(playing.actors.len(), Default::default());
+        for &(index, id) in &cut.cast {
+            if let Some(pair) = playing.paired.get_mut(usize::from(index)) {
+                rules::player::bind_object_to_actor(world, id, pair);
+            }
+        }
+    }
     // In the list's order as state 1 binds (0x007E3E20, after the moves at 0x007E3DD8): a `HENCHMAN` actor takes the
     // party's next member in that order. An actor LoadCutscene mapped is not resolved (`Actor::Bind` 0x007E36B0
     // resolves only while its +0x1C0 is -1).

@@ -4,6 +4,25 @@ use paragon_core::conversation::cutscene::cutscene_player::CutscenePlayer;
 use paragon_core::conversation::cutscene::{self as rules, step};
 use paragon_formats::cutscene::Cutscene;
 
+#[cfg(all(feature = "coop", feature = "gui"))]
+impl Playing {
+    pub(crate) fn scene_event(&self) -> paragon_coop::SceneCut {
+        let (at, turn) = self.stage();
+        paragon_coop::SceneCut {
+            at: at.to_array(),
+            turn: turn.to_array(),
+            offset: self.incoming.to_array(),
+            staged: self.stage_file.is_some() || at != Vec3::ZERO || turn != Quat::IDENTITY,
+            cast: self
+                .actors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| Some((u16::try_from(i).ok()?, a.object?)))
+                .collect(),
+        }
+    }
+}
+
 /// A cutscene's sound action (ACSP) started, the cut's sounds stopped by a seek's reset, or the cut let go
 /// (gamesound.rs plays them).
 #[derive(Message, Clone, Debug, PartialEq)]

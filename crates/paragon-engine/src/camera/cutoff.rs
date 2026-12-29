@@ -133,6 +133,7 @@ pub(super) fn advance_roof_fade(
     mut fade: ResMut<RoofFade>,
     mut scene_cutoff: ResMut<SceneCutoff>,
     mut was_released: Local<bool>,
+    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
 ) {
     // The frame's tests (`IsCameraAboveRoofCutoff` 0x0076F6E0 against the area's height): a reset's and the update's
     // own, the last of each.
@@ -154,6 +155,8 @@ pub(super) fn advance_roof_fade(
         // In explore and combat, whose camera controller makes the tests (0x0076F5A0): the fade set at once by a
         // reset's, started as the frame's answer changes; in any other mode it only advances.
         let explore = mode.mode().is_explore_or_combat();
+        #[cfg(all(feature = "coop", feature = "gui"))]
+        let explore = explore && playback.is_none();
         let prev = (fade.above, fade.value);
         fade.bypass_change_detection()
             .update(explore, above, reset, time.delta_secs());

@@ -6,7 +6,7 @@ This build is experimental. Back up the campaign and save progress in a separate
 
 ## Open or join a lobby
 
-Everyone needs a matching co-op build, a local installation and the DLC used by the save. Keep the game, both helpers and `paragon-lobby.json` in the same folder. Update all three executables together. Disable custom overrides and Paragon mods.
+Everyone needs a matching co-op build, a local installation and the DLC used by the save. This build uses protocol 8. Keep the game, both helpers and `paragon-lobby.json` in the same folder. Update all three executables together and restart on every machine. Disable custom overrides and Paragon mods.
 
 - On Windows, run `$env:PARAGON_NO_MODS = '1'` in PowerShell, then start `.\paragon.exe` alongside `companion-host.exe` and `companion-join.exe`.
 - On macOS, run `PARAGON_NO_MODS=1 ./paragon` from the directory containing `companion-host` and `companion-join`. Use **⌘Q** to quit the guest window.
@@ -26,7 +26,7 @@ Right-click the ground to see a destination marker and send your group into form
 
 ### NPC conversations
 
-Right-click an NPC to start a conversation. Everyone can see the NPC’s text and available replies. **The player who started the conversation chooses the answer.** Other players can click a visible reply to suggest it. The dialogue shows each player’s suggestion. Suggestions never advance the conversation.
+Right-click an NPC to start a conversation. Each game plays the current line or in-engine cut from its installed files, including its camera and voice. Everyone can see the NPC’s text and available replies. **The player who started the conversation chooses the answer.** Other players can click a visible reply to suggest it. The dialogue shows each player’s suggestion. Suggestions never advance the conversation.
 
 Guests can click a reply or press **1–0** for the first ten choices. A guest who is speaking can press **Space** to advance when the game allows it. Close any open guest menus to see the conversation. Player 1 handles forced and story conversations and takes over if the speaker disconnects.
 
@@ -73,7 +73,9 @@ To use the second newest save, run `.\companion-host.exe --pair 2` in the folder
 
 The host runs AI, movement, combat and campaign scripts. Guests receive updates for party members, nearby creatures and world objects. The guest shows movement feedback locally while the host checks orders. Area changes and changes to active party membership send a new checkpoint. If scenery, doors or creatures differ, Player 1 can press **Ctrl+Shift+F11** during play to refresh all guests. Expect a loading screen.
 
-Use Player 1 for party composition, loot, merchants, gifts, crafting, repairs, item destruction, travel, saving and loading. Live quest updates, cutscene visuals, voice, effects and newly spawned objects may differ between players. See [Co-op networking](COMPANION_COOP_NETWORKING.md) for synchronization details and design decisions.
+The host sends hit reactions, damage indicators, floating text, weapon trails and supported spell effects to the other players. Each game renders them locally. Guests also receive quest, approval, item, money and level-up notices. Some lasting ground effects, objects spawned by scripts, prerecorded movies and scenes that start during area loading can still differ between players.
+
+Use Player 1 for party composition, loot, merchants, gifts, crafting, repairs, item destruction, travel, saving and loading. Some quest and inventory changes require a checkpoint. See [Co-op networking](COMPANION_COOP_NETWORKING.md) for the architecture, its limitations and why the game keeps one authoritative campaign.
 
 ## Troubleshooting
 

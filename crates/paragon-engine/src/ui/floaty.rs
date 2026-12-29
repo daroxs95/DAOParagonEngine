@@ -362,12 +362,15 @@ struct Names {
 fn take_requests(
     mut interface: ResMut<paragon_core::gui::Interface>,
     cameras: Query<&Camera, With<PathCamera>>,
+    #[cfg(feature = "coop")] mut capture: crate::coop::events::Capture,
 ) -> Option<Vec<paragon_core::gui::FloatyRequest>> {
     let camera = cameras.iter().find(|c| c.is_active)?;
     camera.physical_viewport_size()?;
     if interface.floaties.is_empty() {
         return Some(Vec::new());
     }
+    #[cfg(feature = "coop")]
+    capture.floaties(&interface.floaties);
     Some(std::mem::take(&mut interface.floaties))
 }
 

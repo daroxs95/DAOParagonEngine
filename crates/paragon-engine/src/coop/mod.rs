@@ -4,6 +4,8 @@ pub(crate) mod controls;
 #[cfg(feature = "gui")]
 pub(crate) mod dialogue;
 #[cfg(feature = "gui")]
+pub(crate) mod events;
+#[cfg(feature = "gui")]
 pub(crate) mod gear;
 #[cfg(feature = "gui")]
 pub(crate) mod leveling;
@@ -13,6 +15,8 @@ mod menu_test;
 pub(crate) mod menus;
 pub(crate) mod party;
 pub(crate) mod replica;
+#[cfg(feature = "gui")]
+pub(crate) mod scene;
 pub(crate) mod status;
 #[cfg(feature = "gui")]
 pub(crate) mod title;
@@ -109,6 +113,8 @@ pub(crate) struct Hosting {
     host: Host,
     #[cfg(feature = "gui")]
     dialogue: dialogue::HostDialogue,
+    #[cfg(feature = "gui")]
+    director: scene::Director,
     room: Option<paragon_coop::launch::lobby::Room>,
     players: BTreeMap<u64, Player>,
     last: Option<Instant>,
@@ -133,6 +139,8 @@ impl Hosting {
             host,
             #[cfg(feature = "gui")]
             dialogue: default(),
+            #[cfg(feature = "gui")]
+            director: default(),
             room: None,
             players: default(),
             last: None,
@@ -188,6 +196,8 @@ fn finish_guest(world: &mut World) {
 }
 
 pub(crate) fn install(app: &mut App, mode: Mode) {
+    #[cfg(feature = "gui")]
+    events::install(app);
     #[cfg(feature = "gui")]
     menu_test::install(app, &mode);
     controls::install(app);
@@ -333,6 +343,8 @@ fn host_frame(world: &mut World) {
     let Some(mut session) = world.remove_resource::<Hosting>() else {
         return;
     };
+    #[cfg(feature = "gui")]
+    let mut effects = events::drain(world);
     // Pregame unloads the campaign. The Escape menu only pauses it.
     // Drop the listener even if there is no guest or the new world has no actors.
     if returned_to_menu(world) {
@@ -387,6 +399,9 @@ fn host_frame(world: &mut World) {
                     #[cfg(feature = "gui")]
                     {
                         session.dialogue = default();
+                        session.director = default();
+                        // These orders were collected during the previous epoch.
+                        effects.clear();
                         world.remove_resource::<paragon_core::game::carry_out::GuestConversation>();
                     }
                     session.initial = true;
@@ -425,6 +440,8 @@ fn host_frame(world: &mut World) {
     }
     #[cfg(feature = "gui")]
     session.dialogue.update(world, &inputs, &session.host);
+    #[cfg(feature = "gui")]
+    session.host.broadcast(&effects);
     // A late join or a slow guest never stalls an already active group.
     // Preserve user pause independently from the initial load barrier.
     if session.initial && in_play(world) {
@@ -547,14 +564,16 @@ fn host_frame(world: &mut World) {
         views.push((peer, guest, input));
     }
     if publication_due(&mut session.last, Instant::now()) {
+        #[cfg(feature = "gui")]
+        let current_scene = session.director.capture(world, session.area, session.generation);
         let mut labels = Vec::new();
         let mut unassigned = false;
         for (peer, mut guest, input) in views {
             let Some(number) = session.host.player_number(peer) else {
                 continue;
             };
-            // A transition can open straight into a cutscene. Keep the guest on its previous
-            // scene until generation and area have been checked in exploration or combat.
+            // A scene has its own presentation clock. Orders stay disabled until we
+            // have checked the campaign generation and resumed a playable world.
             let mut state = if in_play(world) {
                 party::refresh_pause(world, &mut guest);
                 replica::capture(world, guest.actor, guest.paused).unwrap_or_default()
@@ -585,6 +604,12 @@ fn host_frame(world: &mut World) {
             state.message = status::message(world, &guest);
             #[cfg(feature = "gui")]
             session.dialogue.publish(&mut state, peer);
+            #[cfg(feature = "gui")]
+            if let Some((scene, ms)) = &current_scene {
+                state.scene = Some(scene.clone());
+                state.world_ms = *ms;
+                state.paused = true;
+            }
             // Match on stable IDs after choosing this player's nearest objects.
             // Distance sorting alone would reshuffle unchanged records each frame.
             state.units.sort_unstable_by_key(|u| u.id);
@@ -718,13 +743,29 @@ fn end_guest(world: &mut World, error: Option<&str>) {
     world.insert_resource(Leaving(Instant::now()));
 }
 
+#[cfg(feature = "gui")]
+fn present_effects(world: &mut World, cues: &[paragon_coop::PresentationEvent], visible: bool) {
+    // Drop obscured hit effects. Preserve notifications and lasting changes
+    // so a buff ending while the inventory is open cannot remain on screen.
+    for event in cues {
+        if visible || !event.transient() {
+            events::play(world, event);
+        }
+    }
+}
+
 fn guest_frame(world: &mut World) {
     #[cfg(feature = "gui")]
     title::guest::update(world);
     let Some(mut guest) = world.remove_resource::<Joining>() else {
         return;
     };
+    #[cfg(feature = "gui")]
+    let (update, cues) = guest.client.poll_frame();
+    #[cfg(not(feature = "gui"))]
     let update = guest.client.poll();
+    #[cfg(feature = "gui")]
+    scene::receive(world, &update);
     #[cfg(feature = "gui")]
     let reply = dialogue::receive(world, &update);
     if matches!(update, GuestUpdate::Offline) {
@@ -748,6 +789,7 @@ fn guest_frame(world: &mut World) {
         }
         #[cfg(feature = "gui")]
         GuestUpdate::World(state) if guest.pending.is_none() && menus::open(world) => {
+            present_effects(world, &cues, false);
             controls::sync_aim(world, None, None);
             // A guest can read the local book without giving up the seat or pausing the host.
             controls::sample(world, false);
@@ -769,6 +811,8 @@ fn guest_frame(world: &mut World) {
                 }
             };
             controls::sync_destinations(world, &state);
+            #[cfg(feature = "gui")]
+            present_effects(world, &cues, !state.units.is_empty());
             let playable = actor.is_some() && state.accepts_input();
             if actor.is_some()
                 && let Some((yaw, pitch, zoom)) = guest.orbit.take()

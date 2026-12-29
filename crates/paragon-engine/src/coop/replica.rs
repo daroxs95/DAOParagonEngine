@@ -22,9 +22,13 @@ use paragon_core::{
 
 use crate::{
     camera::CameraTarget,
-    creature::clipset::ClipSet,
+    creature::clipset::{ClipSet, MOVEMENT_ANIMATION, PAUSE_ROW},
     movement::ground::Ground,
-    scripting::{objects::drawing_in, rules},
+    scripting::{
+        objects::drawing_in,
+        performer::{MOVE_BLEND, Performer, clips::enter_idle_in_world},
+        rules,
+    },
     vector::{ToCore, ToGlam},
     world::{level::hero::Walker, rooms::RoomVisibility},
 };
@@ -44,30 +48,34 @@ fn party(w: &Rules, id: u32) -> bool {
     id == w.hero() || w.party_state().membership.active().contains(&id)
 }
 
-fn clip(world: &World, id: u32, mut row: i32, moving: bool) -> (i32, f32) {
-    let Some(drawing) = drawing_in(world, id) else {
-        return (row, 1.0);
+fn capture_clip(world: &World, unit: &mut Unit) {
+    let Some(drawing) = drawing_in(world, unit.id) else {
+        return;
     };
-    // Row zero represents a movement blend tree. Send its walk/run cycle so the guest can
-    // animate the native body without following a second path or consuming root motion.
-    let node = if moving
-        && row == 0
-        && let Some(walker) = world.get::<Walker>(drawing)
-    {
-        if walker.running && walker.run.is_some() {
-            row = 70;
-            walker.run
-        } else {
-            row = 56;
-            walker.walk
+    let mut node = world.get::<ClipSet>(drawing).and_then(ClipSet::main);
+    if let Some(walker) = world.get::<Walker>(drawing) {
+        // World::moving also includes standing turns, stops and the fade into idle.
+        // Only the controller's actual gait can drive a repeating locomotion clip.
+        unit.moving &= walker.motion == paragon_core::ai::movement::Motion::Moving && walker.speed > 0.01;
+        if unit.action == MOVEMENT_ANIMATION && !unit.dead {
+            if let Some(held) = walker.anim.held().filter(|held| held.row > PAUSE_ROW) {
+                unit.transition = true;
+                unit.action = held.row;
+                node = Some(held.node);
+            } else if unit.moving {
+                if walker.running && walker.run.is_some() {
+                    unit.action = 70;
+                    node = walker.run;
+                } else {
+                    unit.action = 56;
+                    node = walker.walk;
+                }
+            }
         }
-    } else {
-        world.get::<ClipSet>(drawing).and_then(ClipSet::main)
-    };
-    let speed = node
+    }
+    unit.speed = node
         .and_then(|n| world.get::<AnimationPlayer>(drawing)?.animation(n))
         .map_or(1.0, |a| a.speed());
-    (row, speed)
 }
 
 fn capture_unit(w: &Rules, o: &Object) -> Option<Unit> {
@@ -75,9 +83,7 @@ fn capture_unit(w: &Rules, o: &Object) -> Option<Unit> {
     let place = w.place(id)?;
     let combat = &w.creature(id)?.combat;
     let rows = w.playing_rows(id);
-    let moving = w.moving(id);
-    let (action, speed) = clip(w.ecs(), id, rows.map_or(0, PlayingRows::current).max(0), moving);
-    let unit = Unit {
+    let mut unit = Unit {
         id,
         tag: o.tag.clone(),
         template: o.resref.clone(),
@@ -91,11 +97,13 @@ fn capture_unit(w: &Rules, o: &Object) -> Option<Unit> {
         target: combat.attack_target(),
         fighting: combat.state().is_in_combat(),
         armed: [combat.main_hand_drawn(), combat.off_hand_drawn()],
-        moving,
-        action,
+        moving: w.moving(id),
+        transition: false,
+        action: rows.map_or(0, PlayingRows::current).max(0),
         plays: rows.map_or(0, PlayingRows::plays),
-        speed,
+        speed: 1.0,
     };
+    capture_clip(w.ecs(), &mut unit);
     unit.valid().then_some(unit)
 }
 
@@ -192,15 +200,20 @@ struct Replica {
     frame: Option<Arc<Snapshot>>,
     actor: Option<u32>,
     start: Start,
-    poses: HashMap<u32, Pose>,
+    poses: HashMap<u32, ReplicaPose>,
     props: HashMap<u32, u32>,
+    // Effects can outlive a unit's membership in the nearby object set. This
+    // table is dropped with the replica on checkpoint replacement or unload.
+    #[cfg(feature = "gui")]
+    effects: HashMap<(u32, i32), u32>,
 }
 
-struct Pose {
+struct ReplicaPose {
     host: u32,
     motion: Motion,
     drawing: Option<Entity>,
     row: i32,
+    transition: bool,
     plays: u32,
     combat_trees: bool,
     armed: [bool; 2],
@@ -219,6 +232,158 @@ pub(super) fn host_id(world: &World, local: u32) -> Option<u32> {
         .get(&local)
         .map(|p| p.host)
         .or_else(|| replica.props.get(&local).copied())
+}
+
+/// A scene may be the first frame after a checkpoint. Include its own cast even
+/// when a speaker was outside a guest's last set of nearby actors.
+#[cfg(feature = "gui")]
+pub(super) fn identify_cast(world: &World, scene: &mut paragon_coop::Scene) {
+    let w = rules::rules(world);
+    let mut ids: Vec<_> = scene.referenced_objects().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    scene.identities = ids
+        .into_iter()
+        .filter_map(|id| {
+            let object = w.get(id)?;
+            let placeable = match object.kind {
+                ObjectType::Creature => false,
+                ObjectType::Placeable => true,
+                _ => return None,
+            };
+            Some(paragon_coop::SceneIdentity {
+                id,
+                tag: object.tag.clone(),
+                template: object.resref.clone(),
+                hero: id == w.hero(),
+                party: party(w, id),
+                placeable,
+            })
+        })
+        .collect();
+}
+
+/// Reuse the normal role, area and ambiguity checks without applying an actor
+/// pose, changing party selection or depending on a previous world sample.
+#[cfg(feature = "gui")]
+pub(super) fn map_cast(world: &World, scene: &paragon_coop::Scene) -> HashMap<u32, u32> {
+    let w = rules::rules(world);
+    let Some(area) = selection::get_controlled_creature_area(w) else {
+        return HashMap::new();
+    };
+    let units: Vec<_> = scene
+        .identities
+        .iter()
+        .filter(|o| !o.placeable)
+        .map(|o| Unit {
+            id: o.id,
+            tag: o.tag.clone(),
+            template: o.template.clone(),
+            hero: o.hero,
+            party: o.party,
+            ..default()
+        })
+        .collect();
+    let mut mapped = map_units(w, area, &units);
+    for prop in scene.identities.iter().filter(|o| o.placeable) {
+        if w.get(prop.id)
+            .is_some_and(|o| o.kind == ObjectType::Placeable && o.tag == prop.tag && o.resref == prop.template)
+            && w.place(prop.id).is_some_and(|p| p.area == area)
+            && w.placeable(prop.id).is_some()
+        {
+            mapped.insert(prop.id, prop.id);
+        }
+    }
+    mapped
+}
+
+/// Transient events use the identities resolved by the last world snapshot.
+#[cfg(feature = "gui")]
+pub(super) fn local_id(world: &World, host: u32) -> Option<u32> {
+    let replica = world.get_resource::<Replica>()?;
+    if generation(world) != replica.generation {
+        return None;
+    }
+    replica
+        .poses
+        .iter()
+        .find_map(|(&local, pose)| (pose.host == host).then_some(local))
+        .or_else(|| {
+            replica
+                .props
+                .iter()
+                .find_map(|(&local, &id)| (id == host).then_some(local))
+        })
+}
+
+#[cfg(feature = "gui")]
+pub(super) fn effect_holder(world: &mut World, host: u32, id: i32, start: Option<u32>) -> Option<u32> {
+    ensure_replica(world);
+    let mut replica = world.resource_mut::<Replica>();
+    let key = (host, id);
+    if let Some(local) = start {
+        if replica.effects.len() >= 4096 && !replica.effects.contains_key(&key) {
+            return None;
+        }
+        Some(*replica.effects.entry(key).or_insert(local))
+    } else {
+        replica.effects.remove(&key)
+    }
+}
+
+/// A scene can replace the last walking frame before its stop was published.
+/// Release the native locomotion clips now, retaining the cast's ID mapping.
+#[cfg(feature = "gui")]
+pub(super) fn begin_scene(world: &mut World) {
+    if !rules::has_rules(world) {
+        return;
+    }
+    ensure_replica(world);
+    world.resource_scope(|world, mut replica: Mut<Replica>| {
+        replica.frame = None;
+        replica.start = Start::Held;
+        for (&id, pose) in &replica.poses {
+            if rules::rules(world).moving(id) {
+                rules::rules_mut(world).set_moving(id, false);
+            }
+            let Some(drawing) = pose.drawing.filter(|&e| drawing_in(world, id) == Some(e)) else {
+                continue;
+            };
+            if rules::rules(world).playing(id) == Some(MOVEMENT_ANIMATION) {
+                enter_idle_in_world(world, drawing);
+            } else if !world
+                .get::<ClipSet>(drawing)
+                .is_some_and(ClipSet::is_movement_deactivating)
+            {
+                continue;
+            }
+            // A paused world may never take another movement step to retire the
+            // fading leaves. Use the same StopLeafClips operation as HardStop.
+            if let Ok(mut body) = world.get_entity_mut(drawing)
+                && let Ok((performer, mut clips, mut player)) =
+                    body.get_components_mut::<(&Performer, &mut ClipSet, &mut AnimationPlayer)>()
+            {
+                let nodes = performer
+                    .movement
+                    .as_ref()
+                    .map_or_else(Vec::new, |graph| graph.all_locomotion_nodes());
+                clips.stop_movement_leaves(&mut player, &nodes);
+            }
+        }
+    });
+}
+
+/// A cut may have replaced a model, changed its position or taken over its
+/// animation graph. Treat the next world publication as a fresh presentation.
+#[cfg(feature = "gui")]
+pub(super) fn end_scene(world: &mut World) {
+    if let Some(mut replica) = world.get_resource_mut::<Replica>() {
+        replica.frame = None;
+        replica.actor = None;
+        replica.start = Start::Held;
+        replica.poses.clear();
+        replica.props.clear();
+    }
 }
 
 /// The guest doesn't advance combat time. Feed its existing quickbar the host's
@@ -384,7 +549,7 @@ impl Motion {
     // Bridge a missed 30 Hz update without letting a stalled connection carry an actor away.
     const MAX_AHEAD: f32 = 0.080;
 
-    fn sample(u: &Unit, last: Option<&Pose>, interval_ms: Option<i64>) -> Self {
+    fn sample(u: &Unit, last: Option<&ReplicaPose>, interval_ms: Option<i64>) -> Self {
         let position = Vec3::from_array(u.position);
         let mut velocity = Vec3::ZERO;
         if u.moving
@@ -667,19 +832,41 @@ fn release_loaded_stance(world: &mut World, drawing: Entity) {
     }
 }
 
-/// Walking and running belong to the movement graph. A normal action-row
-/// lookup can resolve to the idle replacement or miss the movement-only clip.
-/// Drive just the visible cycle, without advancing another movement controller.
-fn play_stride(world: &mut World, drawing: Entity, row: i32, combat: bool, speed: f32) -> Option<()> {
-    use crate::{creature::clipset::MOVEMENT_ANIMATION, scripting::performer::Performer};
-    let mut body = world.get_entity_mut(drawing).ok()?;
+/// Play the host's movement tree on the local model. The same native transitions
+/// and idle handoff run here without applying their root motion a second time.
+fn play_motion(world: &mut World, entity: Entity, drawing: Entity, pose: &ReplicaPose) -> Option<()> {
+    let [mut holder, mut body] = world.get_entity_mut([entity, drawing]).ok()?;
+    let mut rows = holder.get_mut::<PlayingRows>()?;
     let (performer, mut clips, mut player) = body
         .get_components_mut::<(&Performer, &mut ClipSet, &mut AnimationPlayer)>()
         .ok()?;
-    let graph = performer.movement.as_ref()?;
-    let combat = combat && graph.combat.is_some();
+    if pose.transition {
+        let node = if let Some(graph) = &performer.movement {
+            let combat = pose.combat_trees && graph.combat.is_some();
+            let node = graph.active(combat).transitions.get(&pose.row)?.0;
+            clips.activate_transition_group(combat, MOVE_BLEND);
+            node
+        } else {
+            performer.clips.get(&pose.row)?.0
+        };
+        let next = performer.clips.get(&rows.next()).map(|&(n, _)| n);
+        clips
+            .play_transition(&mut rows, &mut player, node, MOVE_BLEND, next)
+            .set_speed(pose.speed);
+        return Some(());
+    }
+    let Some(graph) = &performer.movement else {
+        let (node, _) = performer.cycle(pose.row == 70)?;
+        clips
+            .play_movement(&mut rows, &mut player, node, MOVE_BLEND)
+            .repeat()
+            .set_speed(pose.speed);
+        clips.set_movement_leaves(&[node]);
+        return Some(());
+    };
+    let combat = pose.combat_trees && graph.combat.is_some();
     let tree = graph.active(combat);
-    let node = if row == 70 {
+    let node = if pose.row == 70 {
         tree.run.or(tree.walk_forward)
     } else {
         tree.walk_forward.or(tree.run)
@@ -695,13 +882,13 @@ fn play_stride(world: &mut World, drawing: Entity, row: i32, combat: bool, speed
     let blend = if phase.is_some() {
         std::time::Duration::ZERO
     } else {
-        std::time::Duration::from_millis(125)
+        MOVE_BLEND
     };
     clips.activate_motion(combat, blend);
     clips
-        .show(&mut player, MOVEMENT_ANIMATION, node, blend, false)
+        .play_movement(&mut rows, &mut player, node, blend)
         .repeat()
-        .set_speed(speed)
+        .set_speed(pose.speed)
         .set_seek_time(phase.unwrap_or_default());
     let groups = if Some(node) == tree.run {
         (0., 1., 0., 0.)
@@ -713,7 +900,13 @@ fn play_stride(world: &mut World, drawing: Entity, row: i32, combat: bool, speed
     Some(())
 }
 
-fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Option<&Pose>, motion: Motion) -> Pose {
+fn animate(
+    game: &mut paragon_core::game::Game<'_>,
+    id: u32,
+    u: &Unit,
+    old: Option<&ReplicaPose>,
+    motion: Motion,
+) -> ReplicaPose {
     let w = &mut *game.world;
     let row = match u.action {
         0 | 1 if u.dead => 3,
@@ -728,12 +921,13 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
     // EnterIdle plays the pause at normal speed, independent of locomotion.
     let speed = if u.action == 0 && row == 1 { 1.0 } else { u.speed };
     let body = w.playing_rows(id);
-    let pose = Pose {
+    let pose = ReplicaPose {
         host: u.id,
         motion,
         drawing,
         // A drawing can precede its body on load. Do not cache an unplayed row.
         row: if body.is_some() { row } else { 0 },
+        transition: u.transition,
         plays: u.plays,
         combat_trees,
         armed: u.armed,
@@ -746,8 +940,13 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
         || old.is_some_and(|p| p.armed != u.armed || p.combat_trees != combat_trees);
     // A repeat of the same network frame must never restart an attack. A new play of the same
     // one-shot must restart it, while walking and idle loops can continue uninterrupted.
-    let looping = matches!(row, 1 | 56 | 70);
-    let same_play = body.current() == row && old.is_some_and(|p| p.row == row && (p.plays == u.plays || looping));
+    let stride = u.moving && !u.transition && matches!(row, 56 | 70);
+    let movement = stride || u.transition;
+    let looping = row == PAUSE_ROW || stride;
+    let same_play = (body.current() == row
+        || (movement && body.current() == MOVEMENT_ANIMATION)
+        || (u.transition && body.current() == PAUSE_ROW))
+        && old.is_some_and(|p| p.row == row && p.transition == u.transition && (p.plays == u.plays || looping));
     if new_body && let Some(entity) = drawing {
         release_loaded_stance(w.ecs_mut(), entity);
     }
@@ -757,7 +956,7 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
         body_trees::set_combat_trees(w, game.tables, id, combat_trees);
         body_trees::update_weapon_trees_on_body(w, game.tables, id, drawn);
     }
-    if same_play && !new_body && !(stance_changed && looping) {
+    if same_play && !new_body && !(stance_changed && (looping || movement)) {
         if old.is_some_and(|p| p.speed != speed)
             && let Some(drawing) = drawing
             && let Some(node) = w.ecs().get::<ClipSet>(drawing).and_then(ClipSet::main)
@@ -775,15 +974,22 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
             u.armed
         );
     }
-    if let Some(mut rows) = w.ecs_mut().get_mut::<PlayingRows>(entity) {
-        rows.play(row, Some(game.tables));
-        if u.moving
-            && matches!(row, 56 | 70)
-            && let Some(drawing) = drawing
-            && play_stride(w.ecs_mut(), drawing, row, combat_trees, speed).is_some()
-        {
+    if let Some(drawing) = drawing {
+        if movement && play_motion(w.ecs_mut(), entity, drawing, &pose).is_some() {
             return pose;
         }
+        if row == PAUSE_ROW && !new_body && w.playing(id) == Some(MOVEMENT_ANIMATION) {
+            enter_idle_in_world(w.ecs_mut(), drawing);
+            if w.playing(id) == Some(PAUSE_ROW) {
+                return pose;
+            }
+        }
+    }
+    if let Some(mut rows) = w.ecs_mut().get_mut::<PlayingRows>(entity) {
+        // A missing transition belongs to the movement tree only. Fall back to
+        // idle rather than treating its number as a scripted attack or ability.
+        let (row, speed) = if u.transition { (PAUSE_ROW, 1.) } else { (row, speed) };
+        rows.play(row, Some(game.tables));
         // show_played resolves this row from the local model. Never enqueue a gameplay action,
         // activate an ability, process a hit or integrate root motion in response to a packet.
         if w.ecs().contains_resource::<Messages<Played>>() {
@@ -1093,10 +1299,57 @@ mod tests {
     }
 
     #[test]
-    fn native_stride_continues_across_packets_and_a_walk_to_run_change() {
+    fn host_distinguishes_a_stride_from_stopping_turning_and_idle_fade() {
+        use paragon_core::ai::movement::{
+            Motion,
+            anim_controller::Mode,
+            transition::{Held, Kind},
+        };
+        let (mut host, ally, _) = game(false);
+        let run = AnimationNodeIndex::new(1);
+        let stop = AnimationNodeIndex::new(2);
+        let mut walker = Walker {
+            run: Some(run),
+            ..Default::default()
+        };
+        walker.set_moving(true);
+        walker.speed = 4.;
+        let mut player = AnimationPlayer::default();
+        player.play(run).repeat().set_speed(1.25);
+        player.play(stop).set_speed(0.95);
+        let drawing = spawn_drawing(host.ecs_mut(), ally, (walker, player));
+        host.insert_part(ally, PlayingRows::default())
+            .unwrap()
+            .play(MOVEMENT_ANIMATION, None);
+        // The script-visible bit remains set as the controller finishes its stop.
+        host.set_moving(ally, true);
+        let read = |w: &Rules| capture_unit(w, w.get(ally).unwrap()).unwrap();
+        let running = read(&host);
+        assert!(running.moving && !running.transition && running.action == 70 && running.speed == 1.25);
+        for (motion, kind) in [(Motion::Stopping, Kind::Stop), (Motion::Turning, Kind::Turn)] {
+            let mut walker = host.ecs_mut().get_mut::<Walker>(drawing).unwrap();
+            walker.set_state(motion);
+            walker.anim.set_mode(Mode::Transition(Held {
+                kind,
+                row: 74,
+                node: stop,
+            }));
+            let ending = read(&host);
+            assert!(!ending.moving && ending.transition && ending.action == 74 && ending.speed == 0.95);
+        }
+        let mut walker = host.ecs_mut().get_mut::<Walker>(drawing).unwrap();
+        walker.set_state(Motion::Idle);
+        walker.anim.set_mode(Mode::Idle);
+        let idle = read(&host);
+        assert!(!idle.moving && !idle.transition && idle.action == MOVEMENT_ANIMATION);
+        assert!(host.moving(ally));
+    }
+
+    #[test]
+    fn native_stride_continues_across_packets_and_hands_off_to_the_hosts_stop_and_idle() {
         use crate::creature::anim::{MovementGraph, MovementTreeGroups, MovementTreeNodes};
-        use crate::scripting::performer::Performer;
         use bevy::animation::RepeatAnimation;
+        use bevy::ecs::system::RunSystemOnce;
         let (host, ally, _) = game(false);
         let (mut guest, local, _) = game(true);
         let mut graph = AnimationGraph::new();
@@ -1105,19 +1358,28 @@ mod tests {
         let mut tree = MovementTreeNodes::new(groups);
         let walk = graph.add_clip(Handle::default(), 1., groups.walk_forward);
         let run = graph.add_clip(Handle::default(), 1., groups.run);
+        let stop = graph.add_clip(Handle::default(), 1., groups.transition);
+        let pause = graph.add_clip(Handle::default(), 1., base);
         tree.walk_forward = Some(walk);
         tree.run = Some(run);
-        let mut performer = Performer::new(base, Default::default());
+        tree.transitions.insert(74, (stop, String::new()));
+        let mut performer = Performer::new(pause, Default::default());
         performer.movement = Some(MovementGraph {
             exploring: tree,
             combat: None,
             strafe_speed: None,
             strafe_clip_speed: 0.,
         });
+        let mut graphs = Assets::<AnimationGraph>::default();
+        let handle = AnimationGraphHandle(graphs.add(graph));
+        guest.ecs_mut().insert_resource(graphs);
+        let mut time = Time::<()>::default();
+        time.advance_by(MOVE_BLEND);
+        guest.ecs_mut().insert_resource(time);
         let drawing = spawn_drawing(
             guest.ecs_mut(),
             local,
-            (performer, AnimationPlayer::default(), ClipSet::default()),
+            (performer, AnimationPlayer::default(), ClipSet::default(), handle),
         );
         guest.insert_part(local, PlayingRows::default());
         let mut frame = capture(host.ecs(), Some(ally), false).unwrap();
@@ -1146,6 +1408,60 @@ mod tests {
                 .animation(walk)
                 .is_none()
         );
+        let advance = |w: &mut Rules| w.ecs_mut().run_system_once(crate::creature::clipset::advance).unwrap();
+        advance(&mut guest);
+        let unit = frame.units.iter_mut().find(|u| u.id == ally).unwrap();
+        unit.action = 74;
+        unit.transition = true;
+        unit.moving = false;
+        unit.plays += 1;
+        apply(guest.ecs_mut(), &frame).unwrap();
+        assert_eq!(guest.playing(local), Some(MOVEMENT_ANIMATION));
+        assert!(!guest.moving(local));
+        let mut player = guest.ecs_mut().get_mut::<AnimationPlayer>(drawing).unwrap();
+        let clip = player.animation_mut(stop).unwrap();
+        assert_eq!(clip.repeat_mode(), RepeatAnimation::Never);
+        clip.set_seek_time(0.15);
+        apply(guest.ecs_mut(), &frame).unwrap();
+        advance(&mut guest);
+        let player = guest.ecs().get::<AnimationPlayer>(drawing).unwrap();
+        assert_eq!(player.animation(stop).unwrap().seek_time(), 0.15);
+        assert!(player.animation(run).is_none());
+        let unit = frame.units.iter_mut().find(|u| u.id == ally).unwrap();
+        unit.action = MOVEMENT_ANIMATION;
+        unit.transition = false;
+        unit.speed = 0.;
+        apply(guest.ecs_mut(), &frame).unwrap();
+        assert_eq!(guest.playing(local), Some(PAUSE_ROW));
+        assert_eq!(guest.playing_rows(local).unwrap().next(), PAUSE_ROW);
+        assert_eq!(guest.ecs().get::<ClipSet>(drawing).unwrap().main(), Some(pause));
+        let player = guest.ecs().get::<AnimationPlayer>(drawing).unwrap();
+        assert_eq!(player.animation(pause).unwrap().repeat_mode(), RepeatAnimation::Forever);
+        assert_eq!(player.animation(pause).unwrap().speed(), 1.);
+
+        #[cfg(feature = "gui")]
+        {
+            // A conversation can arrive in place of the next stop event.
+            let unit = frame.units.iter_mut().find(|u| u.id == ally).unwrap();
+            unit.action = 56;
+            unit.speed = 1.;
+            unit.moving = true;
+            let frame = Arc::new(frame);
+            apply_frame(guest.ecs_mut(), &frame).unwrap();
+            assert_eq!(guest.playing(local), Some(MOVEMENT_ANIMATION));
+            begin_scene(guest.ecs_mut());
+            assert_eq!(local_id(guest.ecs(), ally), Some(local));
+            assert_eq!(guest.playing(local), Some(PAUSE_ROW));
+            assert!(!guest.moving(local));
+            let player = guest.ecs().get::<AnimationPlayer>(drawing).unwrap();
+            assert!(player.animation(walk).is_none());
+            assert!(player.animation(pause).is_some());
+            end_scene(guest.ecs_mut());
+            assert_eq!(local_id(guest.ecs(), ally), None);
+            apply_frame(guest.ecs_mut(), &frame).unwrap();
+            assert_eq!(guest.playing(local), Some(MOVEMENT_ANIMATION));
+            assert_eq!(local_id(guest.ecs(), ally), Some(local));
+        }
     }
 
     #[test]
@@ -1247,6 +1563,34 @@ mod tests {
         assert_eq!(guest.objects().count(), before);
         assert_eq!(selection::controlled(guest.party_state()), guest.hero());
         assert_eq!(guest.property(guest.hero(), HEALTH, PropertyValue::Current), 20.0);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn a_scene_can_resolve_a_late_joiners_cast_before_the_first_world_frame() {
+        let (host, ally, speaker) = game(false);
+        let (mut guest, local_ally, local_speaker) = game(true);
+        let mut scene = paragon_coop::Scene {
+            serial: 1,
+            file: "meeting".into(),
+            line: Some(0),
+            speaker: Some(speaker),
+            owner: Some(speaker),
+            other: Some(ally),
+            partner: Some(host.hero()),
+            ..default()
+        };
+        identify_cast(host.ecs(), &mut scene);
+        assert!(scene.valid());
+        assert_eq!(scene.identities.len(), 3);
+        assert!(local_id(guest.ecs(), speaker).is_none());
+        let mapped = map_cast(guest.ecs(), &scene);
+        assert_eq!(mapped[&speaker], local_speaker);
+        assert_eq!(mapped[&ally], local_ally);
+        assert_eq!(mapped[&host.hero()], guest.hero());
+        let area = guest.place(local_speaker).unwrap().area;
+        guest.add(ObjectType::Creature, "enemy", "enemy.utc", area, Position::ZERO);
+        assert!(!map_cast(guest.ecs(), &scene).contains_key(&speaker));
     }
 
     #[test]
