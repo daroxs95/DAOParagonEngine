@@ -1,11 +1,12 @@
-//! Native co-op. Both PCs run the game. The only upstream messages are companion controls.
-//! A host shares one selected game with the invited player, then sends bounded state updates.
+//! Native co-op. The host shares a campaign checkpoint and bounded state updates
+//! with up to three guests. Guests send controls and frame acknowledgements.
 
+mod delta;
 pub mod launch;
 mod snapshot;
 mod transport;
 
-pub use snapshot::{Prop, Snapshot, Unit};
+pub use snapshot::{DialogueView, Prop, Snapshot, Unit};
 pub use transport::{Client, GuestUpdate, Host, LobbyReservation};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+/// One host plus the three other slots on the party bar.
+pub const MAX_GUESTS: usize = 3;
 pub const PORT: u16 = 39772;
 pub const SAVE_NAME: &str = "Companion/Slot_1";
 pub const SAVE_PATH: &str = "Characters/Companion/Saves/Slot_1/savegame.das";
@@ -179,6 +182,8 @@ pub struct Input {
     pub attack_target: Option<u32>,
     /// Host ID of the clicked world object.
     pub interact: Option<u32>,
+    /// Host offer generation and one-based reply or suggestion. Only the speaker can skip (zero).
+    pub reply: Option<(u32, u8)>,
     /// One right-click on the ground, interpreted as a destination by the host.
     pub walk: Option<[f32; 3]>,
     pub gear: Option<GearAction>,
@@ -215,6 +220,7 @@ impl Default for Input {
             attack: false,
             attack_target: None,
             interact: None,
+            reply: None,
             walk: None,
             gear: None,
             next: false,
@@ -250,6 +256,7 @@ impl Input {
             self.attack,
             self.pick.is_some(),
             self.interact.is_some(),
+            self.reply.is_some(),
             self.walk.is_some(),
             self.gear.is_some(),
         ];
@@ -264,6 +271,16 @@ impl Input {
             && self.caster.is_none_or(object_id)
             && self.attack_target.is_none_or(|id| self.attack && object_id(id))
             && actions.into_iter().filter(|&active| active).count() <= 1
+            && self.reply.is_none_or(|(generation, choice)| {
+                generation != 0
+                    && choice <= DialogueView::MAX_REPLIES
+                    && !self.changes_party()
+                    && self.pause.is_none()
+                    && self.caster.is_none()
+                    && !self.cycle_enemy
+                    && self.x == 0.
+                    && self.y == 0.
+            })
             && self.interact.is_none_or(|id| self.caster.is_some() && object_id(id))
             && self
                 .walk
@@ -342,6 +359,7 @@ impl Controls {
             || input.pick.is_some()
             || input.gear.is_some()
             || input.interact.is_some()
+            || input.reply.is_some()
             || input.walk.is_some()
         {
             self.action = Some((now, input));
@@ -366,6 +384,15 @@ impl Controls {
         input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
         let pending = self.action.take().filter(|(at, _)| fresh(*at));
         let action = pending.map(|(_, i)| i).unwrap_or_default();
+        // Replies survive neutral frames, never repeat with held movement and never
+        // carry a queued pause, party change or action into the conversation.
+        if action.reply.is_some() {
+            return Input {
+                reply: action.reply,
+                ..Input::default()
+            };
+        }
+        input.reply = None;
         input.caster = pending.map_or_else(|| pause.and_then(|(_, _, id)| id), |(_, i)| i.caster);
         // Never relabel a pause request as belonging to a different character.
         input.pause = pause.and_then(|(_, state, id)| (id == input.caster).then_some(state));

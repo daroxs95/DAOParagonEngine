@@ -10,6 +10,8 @@ use bevy::prelude::*;
 pub(in crate::conversation::cutscene) struct SkipKeys<'w, 's> {
     keys: MessageReader<'w, 's, crate::input::KeyMessage>,
     input: ResMut<'w, crate::conversation::dialogue::DialogueInput>,
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    host: Option<ResMut<'w, crate::coop::Hosting>>,
 }
 
 /// The skip (or the remote control's): a script's cutscene to its next skip marker, else to its end, on
@@ -45,6 +47,13 @@ pub(in crate::conversation::cutscene) fn skip(
         return;
     }
     let pressed = if line { dialog } else { cut };
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    let pressed = pressed
+        && !(line
+            && f.host
+                .as_deref_mut()
+                .zip(dialogue.as_deref())
+                .is_some_and(|(host, current)| crate::coop::dialogue::host_action(host, current, 0)));
     // A line's cut plays (state 3) from its start to the next line, holding its last frame: the conversation's Skip
     // asks it for its next marker all that while, after the replies are offered too (0x0068DC9F). The remote control's
     // skip (a given 0) is the key's; while the cut holds the replies any choice given skips, as there is none to

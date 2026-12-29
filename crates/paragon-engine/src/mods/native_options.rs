@@ -20,7 +20,8 @@ use paragon_plugin::gui::{ModScaleform, SharedTree};
 use paragon_plugin::options::ModOptionsRegistry;
 use paragon_plugin::paragon_gui::options_movie::{self, KeySection, Section, Tab};
 
-const PARAGON_INI_FILE: &str = "paragon.ini";
+use paragon_assets::save::paragon_ini_path;
+pub(crate) use paragon_assets::save::{read_launcher_game_dir, read_launcher_value};
 
 /// Built-in Paragon option `mod_id`s mapped to their canonical `[Section]` headers in `paragon.ini`.
 const BUILTIN_PARAGON_SECTIONS: &[(&str, &str)] = &[
@@ -53,39 +54,6 @@ fn builtin_paragon_section_name(mod_id: &str) -> Option<&'static str> {
     BUILTIN_PARAGON_SECTIONS
         .iter()
         .find_map(|&(id, section)| (id == mod_id).then_some(section))
-}
-
-fn paragon_ini_path(options_file: Option<&Path>) -> Option<PathBuf> {
-    crate::ui::options::own_settings_file_at(PARAGON_INI_FILE, options_file)
-}
-
-/// Reads `[Launcher] GameDir` from `paragon.ini` (respecting `PARAGON_OPTIONS`),
-/// returning `None` when the file, section, or key is absent or empty.
-pub fn read_launcher_game_dir(options_file: Option<&Path>) -> Option<PathBuf> {
-    read_launcher_value(options_file, "GameDir").map(PathBuf::from)
-}
-
-pub(crate) fn read_launcher_value(options_file: Option<&Path>, name: &str) -> Option<String> {
-    let ini_text = std::fs::read_to_string(paragon_ini_path(options_file)?).ok()?;
-    let mut in_launcher = false;
-    for raw_line in ini_text.trim_start_matches('\u{feff}').lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(str::trim) {
-            in_launcher = header.eq_ignore_ascii_case("Launcher");
-            continue;
-        }
-        if in_launcher
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case(name)
-        {
-            let trimmed = value.trim();
-            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-    }
-    None
 }
 
 fn mod_ini_path(mod_id: &str, options_file: Option<&Path>) -> Option<PathBuf> {
@@ -331,6 +299,7 @@ pub(crate) fn sync_native_options_and_keys(
                 "paragon_native_optionsmenu",
                 0,
                 Arc::new(move |movie_name, mut swf| {
+                    #[cfg(feature = "gui")]
                     if movie_name.eq_ignore_ascii_case("gp_optionsmenu") {
                         // Console UI already uses large 18pt TV-sized fonts, so hide the PC-only Font Scale slider.
                         let console_sections: Vec<Section> = patch_sections

@@ -151,14 +151,33 @@ fn restore_environment(command: &mut Command, read: impl Fn(&str) -> Option<std:
     }
 }
 
+// PARAGON_OPTIONS and PARAGON_DOCUMENTS both change where the game looks for paragon.ini.
+// Resolve only the install before redirecting them. Never copy the player's other settings.
+fn preserve_install(game: &mut Command, read: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    let options = read("PARAGON_OPTIONS").map(PathBuf::from);
+    if read("PARAGON_GAME").is_none_or(|v| v.is_empty())
+        && let Some(dir) = paragon_assets::save::read_launcher_game_dir(options.as_deref())
+    {
+        game.env("PARAGON_GAME", dir);
+    }
+}
+
 /// A session creates this randomly named directory itself, never a path supplied by the peer.
-struct Scratch(PathBuf);
+pub struct Scratch(PathBuf);
 impl Scratch {
-    fn new(game: &mut Command, profile: &Path, source: Option<&Path>, pair: bool) -> io::Result<Self> {
+    pub fn create() -> io::Result<Self> {
         let id = Invite::new(Ipv4Addr::LOCALHOST)?;
         let dir = std::env::temp_dir().join(format!("Paragon-native-{}", &id.key[..24]));
         fs::create_dir(&dir)?;
-        let scratch = Self(dir);
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn new(game: &mut Command, profile: &Path, source: Option<&Path>, pair: bool) -> io::Result<Self> {
+        let scratch = Self::create()?;
         let dir = &scratch.0;
         let settings = dir.join("Settings");
         fs::create_dir(&settings)?;
@@ -174,6 +193,7 @@ impl Scratch {
         if let Some(src) = source {
             fs::copy(src, dir.join(SAVE_PATH))?;
         }
+        preserve_install(game, |key| std::env::var_os(key));
         game.env("PARAGON_DOCUMENTS", dir)
             .env("PARAGON_SAVES", dir)
             .env("PARAGON_OPTIONS", &options)
@@ -228,7 +248,7 @@ fn base_game() -> io::Result<Command> {
     Ok(game)
 }
 
-fn run_guest(invite: &Invite, profile: &Path, pair: bool, lobby_port: Option<u16>) -> io::Result<()> {
+fn run_guest(invite: &Invite, profile: &Path, pair: bool) -> io::Result<()> {
     let local = if invite.ip.is_loopback() {
         Ipv4Addr::LOCALHOST
     } else {
@@ -249,16 +269,8 @@ fn run_guest(invite: &Invite, profile: &Path, pair: bool, lobby_port: Option<u16
     }
     game.env_remove("PARAGON_LOBBY_PORT")
         .env_remove("PARAGON_LOBBY_CHANNEL");
-    if let Some(port) = lobby_port {
-        game.env("PARAGON_LOBBY_PORT", port.to_string());
-        lobby::quiet(&mut game);
-    } else {
-        println!("Starting Player 2 in a separate game window. Loading the host's session...");
-    }
+    println!("Starting Player 2 in a separate game window. Loading the host's session...");
     let mut child = game.spawn()?;
-    if lobby_port.is_some() {
-        lobby::signal("READY")?;
-    }
     if !child.wait()?.success() {
         return Err(err(
             "Player 2 could not start or lost the host. Check the invitation, installation and DLC.",
@@ -280,10 +292,10 @@ pub fn join() -> io::Result<()> {
     #[cfg(feature = "internet")]
     if code.starts_with(internet::PREFIX) {
         let (_connection, invite) = internet::Session::join(&code)?;
-        return run_guest(&invite, &profile, false, None);
+        return run_guest(&invite, &profile, false);
     }
     let invite = Invite::parse(&code)?;
-    run_guest(&invite, &profile, false, None)
+    run_guest(&invite, &profile, false)
 }
 
 fn wait_for_game(child: &mut Child, endpoint: SocketAddr) -> io::Result<()> {
@@ -382,7 +394,7 @@ pub fn host() -> io::Result<()> {
     let guest = if pair {
         // Stagger initial asset indexing. The guest then receives the same save over loopback.
         std::thread::sleep(Duration::from_secs(2));
-        run_guest(&invite, &profile, true, None)
+        run_guest(&invite, &profile, true)
     } else {
         #[cfg(feature = "internet")]
         let code = internet
@@ -414,7 +426,7 @@ pub fn finish(result: io::Result<()>) -> ExitCode {
             eprintln!("{e}");
             let lobby = matches!(
                 std::env::args().nth(1).as_deref(),
-                Some("--request" | "--lobbies" | "--lobby" | "--host-in-place")
+                Some("--join-in-place" | "--lobbies" | "--lobby" | "--host-in-place")
             );
             if !lobby && io::stdin().is_terminal() {
                 let _ = ask("Press Enter to close. ");
@@ -427,6 +439,30 @@ pub fn finish(result: io::Result<()>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_launch_keeps_the_configured_install_without_overriding_the_environment() -> io::Result<()> {
+        let profile = Scratch::new(&mut Command::new("paragon"), Path::new("unused"), None, false)?;
+        let settings = profile.0.join("Settings");
+        let options = settings.join("DragonAge.ini");
+        let install = "custom/Dragon Age Origins";
+        fs::write(
+            settings.join("paragon.ini"),
+            format!("[Launcher]\nGameDir = {install}\n"),
+        )?;
+        for (explicit, expected) in [(None, Some(install)), (Some(""), Some(install)), (Some("other"), None)] {
+            let mut game = Command::new("paragon");
+            preserve_install(&mut game, |key| match key {
+                "PARAGON_OPTIONS" => Some(options.clone().into_os_string()),
+                "PARAGON_GAME" => explicit.map(Into::into),
+                _ => None,
+            });
+            let change = game.get_envs().find(|(key, _)| *key == "PARAGON_GAME");
+            assert_eq!(change.and_then(|(_, value)| value), expected.map(std::ffi::OsStr::new));
+        }
+        Ok(())
+    }
+
     #[test]
     fn returning_to_multiplayer_discards_the_invite_and_scratch_profile() {
         let mut next = Command::new("companion-host");

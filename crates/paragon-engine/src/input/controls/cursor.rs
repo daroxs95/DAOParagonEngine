@@ -114,6 +114,13 @@ pub fn update_cursor(
                 .is_some_and(crate::input::controller::ControllerState::is_gamepad);
         let dt = f.time.delta_secs();
         let mode = f.mode.mode();
+        // The guest samples commands after this pass. Use the release pixel for its destination
+        // and interaction target even when the previous hover pick is still on the 15 Hz timer.
+        #[cfg(feature = "coop")]
+        let aiming = aiming
+            || world
+                .get_resource::<crate::coop::controls::GuestControls>()
+                .is_some_and(|c| c.picking_destination());
         if !gamepad_aiming && !f.countdown.of(mode).explore_update(dt, aiming, point) {
             return;
         }

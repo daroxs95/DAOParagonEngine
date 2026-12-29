@@ -77,6 +77,8 @@ pub(super) struct Choice<'w> {
     _barks: Res<'w, Barks>,
     dialogue: Res<'w, Dialogue>,
     input: ResMut<'w, DialogueInput>,
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    host: Option<ResMut<'w, crate::coop::Hosting>>,
     time: Res<'w, Time<crate::frame::Frame>>,
     held: Res<'w, RepliesHeld>,
     cuts: Option<Res<'w, crate::conversation::cutscene::Cutscenes>>,
@@ -104,6 +106,14 @@ pub(super) fn choose(keys: Option<MessageReader<KeyMessage>>, choice: Option<Cho
             choice.input.0 = None;
         }
         return;
+    }
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if (skipped || response.is_some())
+        && let Some(host) = choice.host.as_deref_mut()
+        && crate::coop::dialogue::host_action(host, &choice.dialogue, response.map_or(0, |n| n + 1))
+    {
+        skipped = false;
+        response = None;
     }
     let (dt, now) = (choice.time.delta_secs(), choice.time.elapsed_secs());
     let held = choice.held.0;

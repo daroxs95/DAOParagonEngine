@@ -2,7 +2,7 @@
 
 A modern, open-source 64-bit engine reimplementation of **Dragon Age: Origins**, built in Rust on [Bevy](https://bevyengine.org).
 
-**Native companion co-op** is experimental on this branch. Both PCs run `paragon.exe` with their own installed game files. Player 2 controls a living party companion with an independent camera. To try it locally, open `dist\Test two games.cmd`. See the [two-PC setup, controls and co-op build instructions](docs/COMPANION_COOP.md). The upstream v0.2.0 downloads lack this feature.
+**Native companion co-op** on this branch supports a host and up to three guests. Open **Multiplayer** from the title screen to host a campaign, join a lobby or try two windows on one machine. Each player needs their own game files. See the [setup and controls](docs/COMPANION_COOP.md) and [networking design](docs/COMPANION_COOP_NETWORKING.md). This experimental feature is unavailable in upstream v0.2.0 downloads.
 
 <p align="center">
   <img src="docs/screenshots/honnleath.jpg" alt="Honnleath" width="32%">

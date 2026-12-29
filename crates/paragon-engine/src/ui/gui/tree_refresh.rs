@@ -238,7 +238,7 @@ pub(super) fn refresh_tree(
     // 0x0068DDD0 takes the frame timer's step from `CClientExoApp::FrameUpdate` 0x005D7560), which a pause does not
     // stop and the time scale does not stretch.
     let now = time.as_deref().map_or(0.0, Time::elapsed_secs);
-    tree.conversation = dialogue.shown(&talks, cut_runs_on, now).or_else(|| {
+    let local_conversation = dialogue.shown(&talks, cut_runs_on, now).or_else(|| {
         // Keep the letterbox while the last shot waits for GameModeDialog::Leave.
         cutscenes
             .playing
@@ -246,6 +246,12 @@ pub(super) fn refresh_tree(
             .filter(|p| p.is_line_cut())
             .map(|_| default())
     });
+    #[cfg(feature = "coop")]
+    crate::coop::dialogue::show(world, &mut tree, local_conversation);
+    #[cfg(not(feature = "coop"))]
+    {
+        tree.conversation = local_conversation;
+    }
     // Each run of the dialogue's `ShowResponses` (0x00690B70) tells the movie's observers of the replies and of the
     // ready flag, whatever the two now hold.
     for _ in responses_shown.read() {

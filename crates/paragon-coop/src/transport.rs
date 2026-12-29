@@ -12,17 +12,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-pub(crate) const MAGIC: &[u8; 8] = b"DAONAT06";
+pub(crate) const MAGIC: &[u8; 8] = b"DAONAT07";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 // Includes two bounded lists of world objects and escaped labels in a crowded area.
 const SNAP_LIMIT: usize = 384 * 1024;
 // Includes a bounded level-up plan. No client strings or arbitrary commands.
 const INPUT_LIMIT: usize = 768;
-const TICK: Duration = Duration::from_millis(33);
+// Do not make a local tap or direction change wait a full world update.
+const TICK: Duration = Duration::from_millis(16);
+const HEARTBEAT: Duration = Duration::from_millis(250);
 const TIMEOUT: Duration = Duration::from_secs(8);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECKPOINT: u8 = 1;
 const WORLD: u8 = 2;
+const COMPRESSED_WORLD: u8 = 3;
+const DELTA: u8 = 4;
+const MAX_IN_FLIGHT: u32 = 6;
+const FULL_INTERVAL: u32 = 60;
 
 fn bad(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -62,25 +68,63 @@ fn packet(s: &mut TcpStream, kind: u8, epoch: u32, data: &[u8]) -> io::Result<()
 struct Command {
     epoch: u32,
     seq: u32,
+    received: u32,
     ready: bool,
     input: Input,
 }
 
 struct Seat {
     id: u64,
+    player: u8,
+    state: Arc<Snapshot>,
+    mode: ControlMode,
+    sent: u32,
+    acknowledged: u32,
     ready: bool,
     controls: Controls,
+    writer: Option<thread::Thread>,
     stream: TcpStream,
 }
 
 struct Server {
     closed: bool,
     next: u64,
-    seat: Option<Seat>,
+    seats: Vec<Seat>,
     epoch: u32,
     save: Arc<[u8]>,
-    state: Arc<[u8]>,
-    playing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlMode {
+    Blocked,
+    Play,
+    // Bit 0 allows a skip for the speaker. Bits 1-32 allow a visible reply or vote.
+    Reply(u32, u64),
+}
+
+impl ControlMode {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        if snapshot.accepts_input() {
+            Self::Play
+        } else if let Some(view) = snapshot.dialogue.as_ref() {
+            let allowed = (0..=crate::DialogueView::MAX_REPLIES)
+                .filter(|&n| view.accepts((view.generation, n)))
+                .fold(0u64, |bits, n| bits | (1 << n));
+            Self::Reply(view.generation, allowed)
+        } else {
+            Self::Blocked
+        }
+    }
+
+    fn accepts(self, input: Input) -> bool {
+        match (self, input.reply) {
+            (Self::Play, None) => true,
+            (Self::Reply(current, allowed), Some((generation, choice))) => {
+                current == generation && choice <= crate::DialogueView::MAX_REPLIES && allowed & (1 << choice) != 0
+            }
+            _ => false,
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Server>>;
@@ -126,11 +170,9 @@ impl Host {
         let shared = Arc::new(Mutex::new(Server {
             closed: false,
             next: 0,
-            seat: None,
+            seats: Vec::new(),
             epoch: 1,
             save: save.into(),
-            state: serde_json::to_vec(&Snapshot::default())?.into(),
-            playing: false,
         }));
         let service = shared.clone();
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -163,31 +205,78 @@ impl Host {
     }
 
     pub fn connected(&self) -> bool {
-        self.shared.lock().unwrap().seat.is_some()
+        !self.shared.lock().unwrap().seats.is_empty()
     }
 
-    pub fn input(&self) -> Option<(u64, Input)> {
-        let mut server = self.shared.lock().unwrap();
-        let s = server.seat.as_mut()?;
-        s.ready.then(|| (s.id, s.controls.poll(Instant::now())))
+    pub fn full(&self) -> bool {
+        self.shared.lock().unwrap().seats.len() >= crate::MAX_GUESTS
     }
 
-    pub fn publish(&self, snapshot: &Snapshot) -> io::Result<()> {
+    /// The display number can be reused. Only the monotonic session ID owns inputs.
+    pub fn player_number(&self, id: u64) -> Option<u8> {
+        self.shared
+            .lock()
+            .unwrap()
+            .seats
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.player)
+    }
+
+    /// Drain all ready players once, in connection order. A guest downloading the
+    /// checkpoint never blocks the others or takes over their command queue.
+    pub fn inputs(&self) -> Vec<(u64, Input)> {
+        let now = Instant::now();
+        self.shared
+            .lock()
+            .unwrap()
+            .seats
+            .iter_mut()
+            .filter(|s| s.ready)
+            .map(|s| (s.id, s.controls.poll(now)))
+            .collect()
+    }
+
+    pub fn publish_to(&self, id: u64, snapshot: Snapshot) -> io::Result<()> {
         if !snapshot.valid() {
             return Err(bad("Cannot publish invalid game state"));
         }
-        let data = serde_json::to_vec(snapshot)?;
-        if data.len() > SNAP_LIMIT {
-            return Err(bad("Too many visible characters"));
-        }
+        let mode = ControlMode::from_snapshot(&snapshot);
         let mut server = self.shared.lock().unwrap();
-        server.state = data.into();
-        server.playing = snapshot.accepts_input();
-        if !server.playing
-            && let Some(s) = server.seat.as_mut()
-        {
-            s.controls = Controls::default();
+        // Disconnection between input dispatch and capture is harmless.
+        let Some(seat) = server.seats.iter_mut().find(|seat| seat.id == id) else {
+            return Ok(());
+        };
+        if seat.mode != mode {
+            seat.controls = Controls::default();
         }
+        seat.mode = mode;
+        seat.state = Arc::new(snapshot);
+        if let Some(writer) = &seat.writer {
+            writer.unpark();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input(&self) -> Option<(u64, Input)> {
+        self.inputs().into_iter().next()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish(&self, snapshot: &Snapshot) -> io::Result<()> {
+        let id = self.shared.lock().unwrap().seats[0].id;
+        self.publish_to(id, snapshot.clone())
+    }
+
+    /// Update the initial checkpoint for the next arrival without invalidating
+    /// live players' controls or making them reload the area.
+    pub fn refresh_join_save(&self, save: Vec<u8>) -> io::Result<()> {
+        if !save_valid(&save) {
+            return Err(bad("Invalid checkpoint"));
+        }
+        let save = save.into();
+        self.shared.lock().unwrap().save = save;
         Ok(())
     }
 
@@ -203,11 +292,16 @@ impl Host {
             .checked_add(1)
             .ok_or_else(|| bad("Too many area changes"))?;
         server.save = save.into();
-        server.state = serde_json::to_vec(&Snapshot::default())?.into();
-        server.playing = false;
-        if let Some(s) = server.seat.as_mut() {
+        for s in &mut server.seats {
+            s.state = Arc::default();
+            s.mode = ControlMode::Blocked;
+            s.sent = 0;
+            s.acknowledged = 0;
             s.controls = Controls::default();
             s.ready = false;
+            if let Some(writer) = &s.writer {
+                writer.unpark();
+            }
         }
         Ok(())
     }
@@ -217,7 +311,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         let mut server = self.shared.lock().unwrap();
         server.closed = true;
-        if let Some(s) = server.seat.take() {
+        for s in server.seats.drain(..) {
             let _ = s.stream.shutdown(Shutdown::Both);
         }
     }
@@ -234,36 +328,42 @@ fn serve(shared: &Shared, s: &mut TcpStream, key: &str) -> io::Result<()> {
     if &hello[..8] != MAGIC || !bool::from(hello[8..].ct_eq(key.as_bytes())) {
         return Err(bad("Bad invite"));
     }
-    let id = {
+    let (id, player) = {
         let mut server = shared.lock().unwrap();
-        if server.closed || server.seat.is_some() {
+        if server.closed || server.seats.len() >= crate::MAX_GUESTS {
             drop(server);
             s.write_all(b"BUSY")?;
             return Ok(());
         }
         server.next += 1;
         let id = server.next;
-        server.seat = Some(Seat {
+        let player = (2..=4)
+            .find(|n| server.seats.iter().all(|s| s.player != *n))
+            .ok_or_else(|| bad("No free player number"))?;
+        server.seats.push(Seat {
             id,
+            player,
+            state: Arc::default(),
+            mode: ControlMode::Blocked,
+            sent: 0,
+            acknowledged: 0,
             ready: false,
             controls: Controls::default(),
+            writer: None,
             stream: s.try_clone()?,
         });
-        id
+        (id, player)
     };
-    let result = run_session(shared, s, id);
+    let result = run_session(shared, s, id, player);
     let _ = s.shutdown(Shutdown::Both);
     let mut server = shared.lock().unwrap();
-    if server.seat.as_ref().is_some_and(|p| p.id == id) {
-        server.seat = None;
-        server.playing = false;
-        server.state = serde_json::to_vec(&Snapshot::default())?.into();
-    }
+    server.seats.retain(|seat| seat.id != id);
     result
 }
 
-fn run_session(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
+fn run_session(shared: &Shared, s: &mut TcpStream, id: u64, player: u8) -> io::Result<()> {
     s.write_all(b"JOIN")?;
+    s.write_all(&[player])?;
     let mut writer = s.try_clone()?;
     let service = shared.clone();
     thread::Builder::new()
@@ -298,52 +398,115 @@ fn run_session(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
             epoch = server.epoch;
             began = now;
         }
+        let Some(p) = server.seats.iter_mut().find(|p| p.id == id) else {
+            return Ok(());
+        };
+        if cmd.epoch == epoch {
+            if !(p.acknowledged..=p.sent).contains(&cmd.received) {
+                return Err(bad("Invalid world acknowledgement"));
+            }
+            if p.sent - p.acknowledged >= MAX_IN_FLIGHT
+                && cmd.received > p.acknowledged
+                && let Some(writer) = &p.writer
+            {
+                writer.unpark();
+            }
+            p.acknowledged = cmd.received;
+        }
         if cmd.epoch != epoch || !cmd.ready {
             if began.elapsed() > LOAD_TIMEOUT {
                 return Err(bad("Guest took too long to load"));
             }
-            if let Some(p) = server.seat.as_mut() {
-                p.controls = Controls::default();
-                p.ready = false;
-            }
+            // A slow frame must stop held movement without transferring ownership
+            // of a character or an NPC conversation. Only a new checkpoint resets
+            // readiness for an established connection.
+            p.controls = Controls::default();
             continue;
         }
         began = now;
-        let playing = server.playing;
-        let Some(p) = server.seat.as_mut().filter(|p| p.id == id) else {
-            return Ok(());
-        };
         p.ready = true;
-        if playing {
+        if p.mode.accepts(cmd.input) {
             p.controls.accept(cmd.input, now);
         }
     }
 }
 
+// The stream is reliable and ordered. Deltas refer to the previous frame actually
+// written to this peer, never to an unsent render frame or another player's state.
+fn encode_snapshot(previous: Option<&Snapshot>, state: &Snapshot, base: u32) -> io::Result<(u8, Vec<u8>)> {
+    if !base.is_multiple_of(FULL_INTERVAL)
+        && let Some(previous) = previous
+        && let Some(data) = crate::delta::encode(previous, state, base)
+        && data.len() <= SNAP_LIMIT
+    {
+        return Ok((DELTA, data));
+    }
+    let data = serde_json::to_vec(state)?;
+    if data.len() > SNAP_LIMIT {
+        return Err(bad("Too many visible characters"));
+    }
+    if data.len() >= 1024 {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 1);
+        if packed.len() < data.len() {
+            return Ok((COMPRESSED_WORLD, packed));
+        }
+    }
+    Ok((WORLD, data))
+}
+
+fn decode_snapshot(kind: u8, data: &[u8]) -> io::Result<Snapshot> {
+    let unpacked;
+    let json = if kind == COMPRESSED_WORLD {
+        unpacked = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, SNAP_LIMIT)
+            .map_err(|_| bad("Invalid or oversized compressed snapshot"))?;
+        unpacked.as_slice()
+    } else {
+        data
+    };
+    Ok(serde_json::from_slice(json)?)
+}
+
 fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
     let mut epoch = 0;
+    let mut previous: Option<Arc<Snapshot>> = None;
     loop {
-        let (version, save, state) = {
-            let server = shared.lock().unwrap();
-            if server.closed || server.seat.as_ref().is_none_or(|p| p.id != id) {
+        let (version, save, state, base) = {
+            let mut server = shared.lock().unwrap();
+            let version = server.epoch;
+            let save = server.save.clone();
+            let Some(seat) = server.seats.iter_mut().find(|p| p.id == id) else {
                 return Ok(());
+            };
+            seat.writer.get_or_insert_with(thread::current);
+            // Bound queued old positions on a slow route. The next send always
+            // reads the newest state. No socket work occurs under the mutex.
+            if seat.sent - seat.acknowledged >= MAX_IN_FLIGHT {
+                drop(server);
+                thread::park_timeout(HEARTBEAT);
+                continue;
             }
-            (server.epoch, server.save.clone(), server.state.clone())
+            let base = seat.sent;
+            seat.sent = base.checked_add(1).ok_or_else(|| bad("Session is too long"))?;
+            (version, save, seat.state.clone(), base)
         };
         if version != epoch {
             s.set_write_timeout(Some(LOAD_TIMEOUT))?;
             packet(s, CHECKPOINT, version, &save)?;
             s.set_write_timeout(Some(TIMEOUT))?;
             epoch = version;
+            previous = None;
         }
-        packet(s, WORLD, epoch, &state)?;
-        thread::sleep(TICK);
+        let (kind, data) = encode_snapshot(previous.as_deref(), &state, base)?;
+        packet(s, kind, epoch, &data)?;
+        previous = Some(state);
+        thread::park_timeout(HEARTBEAT);
     }
 }
 
 #[derive(Default)]
 struct Remote {
     epoch: u32,
+    frames: u32,
     checkpoint: Option<Vec<u8>>,
     world: Option<Arc<Snapshot>>,
     received: Option<Instant>,
@@ -360,23 +523,35 @@ pub enum GuestUpdate {
 }
 
 pub struct Client {
+    player: u8,
     remote: Arc<Mutex<Remote>>,
     live: Arc<AtomicBool>,
     stream: TcpStream,
 }
 
 impl Client {
+    pub fn player_number(&self) -> u8 {
+        self.player
+    }
+
     pub fn connect(invite: &Invite, local: Ipv4Addr) -> io::Result<(Self, u32, Vec<u8>)> {
-        let port = if invite.ip.is_loopback() && local.is_loopback() {
-            std::env::var("PARAGON_LOBBY_PORT")
-                .ok()
-                .and_then(|v| v.parse::<u16>().ok())
-                .filter(|&p| p >= 1024)
-                .unwrap_or(PORT)
-        } else {
-            PORT
-        };
-        Self::open(invite, local, port)
+        Self::open(invite, local, PORT)
+    }
+
+    /// The networking helper passed a one-use credential over the child pipe.
+    /// Never follow a remote address or a privileged port from this channel.
+    pub fn join_lobby(channel: &str) -> io::Result<(Self, u32, Vec<u8>)> {
+        let (port, code) = channel.split_once(' ').ok_or_else(|| bad("Missing local bridge"))?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1024)
+            .ok_or_else(|| bad("Invalid bridge port"))?;
+        let invite = Invite::parse(code)?;
+        if invite.ip != Ipv4Addr::LOCALHOST {
+            return Err(bad("Expected a local bridge"));
+        }
+        Self::open(&invite, Ipv4Addr::LOCALHOST, port)
     }
 
     pub(crate) fn open(invite: &Invite, local: Ipv4Addr, port: u16) -> io::Result<(Self, u32, Vec<u8>)> {
@@ -393,7 +568,11 @@ impl Client {
         s.read_exact(&mut answer)
             .map_err(|_| bad("Host rejected the invite or closed the session"))?;
         if &answer != b"JOIN" {
-            return Err(bad("The companion seat is already occupied"));
+            return Err(bad("The session is full"));
+        }
+        let player = read_kind(&mut s)?;
+        if !(2..=4).contains(&player) {
+            return Err(bad("Unknown player slot"));
         }
         s.set_read_timeout(Some(LOAD_TIMEOUT))?;
         if read_kind(&mut s)? != CHECKPOINT {
@@ -411,6 +590,7 @@ impl Client {
         }));
         let live = Arc::new(AtomicBool::new(true));
         let client = Self {
+            player,
             remote,
             live,
             stream: s,
@@ -492,12 +672,28 @@ fn read_world(remote: &Mutex<Remote>, s: &mut TcpStream) -> io::Result<()> {
                     ..Default::default()
                 };
             }
-            WORLD => {
-                let snapshot: Snapshot = serde_json::from_slice(&read_vec(s, SNAP_LIMIT)?)?;
-                let mut state = remote.lock().unwrap();
-                if epoch != state.epoch || !snapshot.valid() {
+            WORLD | COMPRESSED_WORLD | DELTA => {
+                let bytes = read_vec(s, SNAP_LIMIT)?;
+                let snapshot = if kind == DELTA {
+                    let (prior, base) = {
+                        let state = remote.lock().unwrap();
+                        (
+                            state.world.clone().ok_or_else(|| bad("Missing delta base"))?,
+                            state.frames,
+                        )
+                    };
+                    crate::delta::decode(&prior, &bytes, base)?
+                } else {
+                    decode_snapshot(kind, &bytes)?
+                };
+                if !snapshot.valid() {
                     return Err(bad("Invalid snapshot"));
                 }
+                let mut state = remote.lock().unwrap();
+                if epoch != state.epoch {
+                    return Err(bad("Wrong snapshot epoch"));
+                }
+                state.frames = state.frames.checked_add(1).ok_or_else(|| bad("Session is too long"))?;
                 state.world = Some(Arc::new(snapshot));
                 state.received = Some(Instant::now());
             }
@@ -518,7 +714,8 @@ fn send_controls(remote: &Mutex<Remote>, live: &AtomicBool, s: &mut TcpStream) -
             Command {
                 seq,
                 ready,
-                epoch: state.input_epoch,
+                epoch: state.epoch,
+                received: state.frames,
                 input: if ready {
                     state.commands.poll(Instant::now())
                 } else {
@@ -546,6 +743,108 @@ mod tests {
     }
 
     #[test]
+    fn in_place_joins_reject_nonlocal_or_invalid_helper_addresses() {
+        let key = "a".repeat(64);
+        for channel in [
+            format!("65536 DAO2:127.0.0.1:{key}"),
+            format!("1023 DAO2:127.0.0.1:{key}"),
+            format!("1234 DAO2:100.64.0.1:{key}"),
+            "1234 invalid".into(),
+        ] {
+            assert!(Client::join_lobby(&channel).is_err());
+        }
+    }
+
+    #[test]
+    fn compressed_world_has_the_same_size_and_validation_limits() {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; SNAP_LIMIT + 1], 1);
+        assert!(decode_snapshot(COMPRESSED_WORLD, &packed).is_err());
+        assert!(decode_snapshot(COMPRESSED_WORLD, b"invalid").is_err());
+    }
+
+    #[test]
+    fn dialogue_input_is_exclusive_bounded_and_delivered_once() {
+        let mut snapshot = Snapshot {
+            dialogue: Some(crate::DialogueView {
+                generation: 3,
+                guest_turn: true,
+                speaker: 2,
+                viewer: 2,
+                votes: [None; 4],
+                line: "Hello.".into(),
+                replies: vec!["Goodbye.".into()],
+            }),
+            ..Snapshot::default()
+        };
+        assert!(snapshot.valid());
+        let mode = ControlMode::from_snapshot(&snapshot);
+        let reply = Input {
+            reply: Some((3, 1)),
+            ..Input::default()
+        };
+        assert!(reply.valid() && mode.accepts(reply));
+        assert!(!mode.accepts(Input::default()));
+        assert!(!ControlMode::Play.accepts(reply));
+        assert!(!mode.accepts(Input {
+            reply: Some((2, 1)),
+            ..reply
+        }));
+        assert!(!mode.accepts(Input {
+            reply: Some((3, 2)),
+            ..reply
+        }));
+        assert!(
+            !Input {
+                reply: Some((0, 0)),
+                ..reply
+            }
+            .valid()
+        );
+        assert!(
+            !Input {
+                reply: Some((3, crate::DialogueView::MAX_REPLIES + 1)),
+                ..reply
+            }
+            .valid()
+        );
+        assert!(!Input { attack: true, ..reply }.valid());
+        let mut controls = Controls::default();
+        let now = Instant::now();
+        controls.accept(reply, now);
+        controls.accept(Input::default(), now);
+        assert_eq!(controls.poll(now).reply, reply.reply);
+        assert!(controls.poll(now).reply.is_none());
+        controls.accept(reply, now);
+        assert_eq!(controls.poll(now).reply, reply.reply);
+        assert!(controls.poll(now).reply.is_none());
+        snapshot.dialogue.as_mut().unwrap().guest_turn = false;
+        assert!(!snapshot.valid(), "a speaker cannot receive a listener's view");
+        snapshot.dialogue.as_mut().unwrap().speaker = 1;
+        let listener = ControlMode::from_snapshot(&snapshot);
+        assert!(listener.accepts(reply));
+        assert!(!listener.accepts(Input {
+            reply: Some((3, 0)),
+            ..reply
+        }));
+        snapshot.dialogue.as_mut().unwrap().votes[1] = Some(1);
+        assert!(snapshot.valid());
+        snapshot.dialogue.as_mut().unwrap().replies[0] = "   ".into();
+        assert!(!snapshot.valid());
+        assert!(!ControlMode::from_snapshot(&snapshot).accepts(reply));
+        snapshot.dialogue.as_mut().unwrap().votes[1] = Some(0);
+        assert!(!snapshot.valid());
+        snapshot.dialogue.as_mut().unwrap().votes[1] = None;
+        let line = r#"""#.repeat(crate::DialogueView::MAX_TEXT);
+        let view = snapshot.dialogue.as_mut().unwrap();
+        view.line = line.clone();
+        view.replies = vec![line; usize::from(crate::DialogueView::MAX_REPLIES)];
+        assert!(snapshot.valid());
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() <= SNAP_LIMIT);
+        snapshot.dialogue.as_mut().unwrap().replies.push("extra".into());
+        assert!(!snapshot.valid());
+    }
+
+    #[test]
     fn bounded_framing_rejects_bad_saves_and_oversized_input() {
         assert!(!save_valid(&[0; 32]));
         assert!(read_vec(&mut (1000000u32.to_be_bytes().as_slice()), INPUT_LIMIT).is_err());
@@ -556,6 +855,7 @@ mod tests {
     fn targeting_and_character_actions_fit_the_input_frame() {
         let mut cmd = Command {
             epoch: u32::MAX,
+            received: u32::MAX,
             seq: u32::MAX,
             ready: true,
             input: Input {
@@ -618,11 +918,14 @@ mod tests {
             });
         }
         assert!(state.valid());
-        assert!(serde_json::to_vec(&state).unwrap().len() <= SNAP_LIMIT);
+        let data = serde_json::to_vec(&state).unwrap();
+        assert!(data.len() <= SNAP_LIMIT);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 1);
+        assert!(packed.len() < data.len() / 4);
+        assert_eq!(decode_snapshot(COMPRESSED_WORLD, &packed).unwrap(), state);
     }
 
-    #[test]
-    fn two_native_endpoints_require_invite_and_epoch_and_reconnect() {
+    fn loopback() -> (Host, Invite, u16, Vec<u8>) {
         let ip = Ipv4Addr::LOCALHOST;
         let invite = Invite::new(ip).unwrap();
         let listener = TcpListener::bind((ip, 0)).unwrap();
@@ -630,10 +933,173 @@ mod tests {
         let mut save = b"GFF V4.0PC  SAVEV1.1".to_vec();
         save.resize(8192, 0);
         let host = Host::listen(listener, invite.clone(), save.clone()).unwrap();
+        (host, invite, port, save)
+    }
+
+    #[test]
+    fn three_guests_receive_their_own_actor_and_send_independent_orders() {
+        let (host, invite, port, mut save) = loopback();
+        let party: Vec<_> = (11..=13)
+            .map(|id| Unit {
+                id,
+                party: true,
+                hp: 10.,
+                ..Unit::default()
+            })
+            .collect();
+        let guests = [2u8, 3, 4].map(|player| {
+            if player == 4 {
+                // Only the late joiner should load this newer save, still in epoch 1.
+                save[42] = 17;
+                host.refresh_join_save(save.clone()).unwrap();
+            }
+            let (guest, epoch, data) = Client::open(&invite, invite.ip, port).unwrap();
+            assert_eq!(epoch, 1);
+            assert_eq!(data, save);
+            assert_eq!(guest.player_number(), player);
+            let id = u64::from(player - 1);
+            assert_eq!(host.player_number(id), Some(player));
+            let actor = Some(9 + u32::from(player));
+            host.publish_to(
+                id,
+                Snapshot {
+                    actor,
+                    units: party.clone(),
+                    ..Snapshot::default()
+                },
+            )
+            .unwrap();
+            eventually(|| matches!(guest.poll(), GuestUpdate::World(s) if s.actor == actor));
+            guest
+        });
+        assert!(host.full());
+        assert!(Client::open(&invite, invite.ip, port).is_err());
+        for guest in &guests {
+            let player = guest.player_number();
+            assert!(matches!(guest.poll(), GuestUpdate::World(s) if s.actor == Some(9 + u32::from(player))));
+            guest.submit(
+                1,
+                Some(Input {
+                    caster: Some(9 + u32::from(player)),
+                    walk: Some([f32::from(player), 0., 0.]),
+                    ..Input::default()
+                }),
+            );
+        }
+        let mut orders = std::collections::HashSet::new();
+        eventually(|| {
+            for (id, input) in host.inputs() {
+                if let Some(point) = input.walk {
+                    assert!(orders.insert(id), "duplicate order for guest {id}");
+                    assert_eq!(input.caster, Some(10 + id as u32));
+                    assert_eq!(point, [id as f32 + 1., 0., 0.]);
+                }
+            }
+            orders.len() == guests.len()
+        });
+
+        save[55] = 23;
+        host.checkpoint(save.clone()).unwrap();
+        assert!(host.inputs().is_empty());
+        for guest in &guests {
+            eventually(|| matches!(guest.poll(), GuestUpdate::Checkpoint(2, data) if data == save));
+        }
+        // Player 3 finishes loading first. The other guests cannot reuse their old input.
+        guests[1].submit(2, Some(Input::default()));
+        eventually(|| matches!(host.inputs().as_slice(), [(2, input)] if input.walk.is_none()));
+    }
+
+    #[test]
+    fn stalled_guest_resumes_at_latest_frame_and_reconnects_with_a_fresh_seat() {
+        let (host, invite, port, save) = loopback();
+        // Use the real receiver but control acknowledgements manually on this socket.
+        let mut slow = TcpStream::connect((invite.ip, port)).unwrap();
+        slow.set_read_timeout(Some(TIMEOUT)).unwrap();
+        slow.write_all(MAGIC).unwrap();
+        slow.write_all(invite.key.as_bytes()).unwrap();
+        let mut answer = [0; 5];
+        slow.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"JOIN\x02");
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let incoming = remote.clone();
+        let mut reader = slow.try_clone().unwrap();
+        let receiver = thread::spawn(move || read_world(&incoming, &mut reader));
+        let acknowledge = |s: &mut TcpStream, seq, received| {
+            let cmd = Command {
+                epoch: 1,
+                seq,
+                received,
+                ready: true,
+                input: Input::default(),
+            };
+            write_vec(s, &serde_json::to_vec(&cmd).unwrap(), INPUT_LIMIT).unwrap();
+        };
+        let frame = |world_ms| Snapshot {
+            world_ms,
+            ..Snapshot::default()
+        };
+        eventually(|| {
+            host.publish_to(1, frame(1)).unwrap();
+            remote.lock().unwrap().frames == MAX_IN_FLIGHT
+        });
+        let (healthy, _, _) = Client::open(&invite, invite.ip, port).unwrap();
+        assert_eq!(healthy.player_number(), 3);
+        for tick in 2..=i64::from(MAX_IN_FLIGHT) + 2 {
+            host.publish_to(1, frame(tick)).unwrap();
+            host.publish_to(2, frame(100 + tick)).unwrap();
+            eventually(|| matches!(healthy.poll(), GuestUpdate::World(s) if s.world_ms == 100 + tick));
+        }
+        assert_eq!(remote.lock().unwrap().frames, MAX_IN_FLIGHT);
+        // Free just one slot. The next delta must skip every superseded intermediate frame.
+        acknowledge(&mut slow, 1, 1);
+        eventually(|| remote.lock().unwrap().frames == MAX_IN_FLIGHT + 1);
+        let latest = remote.lock().unwrap().world.clone().unwrap();
+        assert_eq!(latest.world_ms, i64::from(MAX_IN_FLIGHT) + 2);
+
+        // An acknowledgement ahead of the stream must close only this connection.
+        acknowledge(&mut slow, 2, MAX_IN_FLIGHT + 2);
+        eventually(|| host.player_number(1).is_none());
+        assert!(receiver.join().unwrap().is_err());
+        let (replacement, epoch, data) = Client::open(&invite, invite.ip, port).unwrap();
+        assert_eq!(data, save);
+        assert_eq!(replacement.player_number(), 2);
+        assert_eq!(host.player_number(3), Some(2));
+        let mut resumed = frame(200);
+        resumed.actor = Some(7);
+        resumed.units.push(Unit {
+            id: 7,
+            hp: 10.,
+            party: true,
+            ..Unit::default()
+        });
+        host.publish_to(3, resumed).unwrap();
+        host.publish_to(1, frame(999)).unwrap();
+        host.publish_to(2, frame(300)).unwrap();
+        eventually(|| matches!(replacement.poll(), GuestUpdate::World(s) if s.world_ms == 200));
+        eventually(|| matches!(healthy.poll(), GuestUpdate::World(s) if s.world_ms == 300));
+
+        // A stalled render loop must release held movement without giving up the seat.
+        replacement.submit(
+            epoch,
+            Some(Input {
+                x: 1.,
+                ..Input::default()
+            }),
+        );
+        eventually(|| matches!(host.inputs().as_slice(), [(3, input)] if input.x == 1.));
+        thread::sleep(crate::STALE + 2 * TICK);
+        eventually(|| matches!(host.inputs().as_slice(), [(3, input)] if input.x == 0. && input.y == 0.));
+        assert_eq!(host.player_number(3), Some(2));
+    }
+
+    #[test]
+    fn two_native_endpoints_require_invite_and_epoch_and_reconnect() {
+        let (host, invite, port, mut save) = loopback();
+        let ip = invite.ip;
         assert!(Client::open(&Invite::new(ip).unwrap(), ip, port).is_err());
-        let (guest, epoch, data) = Client::open(&invite, ip, port).unwrap();
+        let (guest, epoch, data) = Client::join_lobby(&format!("{port} {}", invite.code())).unwrap();
         assert_eq!(save, data);
-        assert!(Client::open(&invite, ip, port).is_err());
+        assert_eq!(host.player_number(1), Some(2));
         let snap = Snapshot {
             actor: Some(7),
             units: (7..=8)
@@ -766,5 +1232,71 @@ mod tests {
         assert_eq!(copy, save);
         drop(host);
         eventually(|| matches!(second.poll(), GuestUpdate::Offline));
+    }
+}
+
+#[cfg(test)]
+mod wire_cost {
+    use super::*;
+    use crate::{Prop, Unit};
+
+    /// Includes the actual nine-byte record header and periodic full snapshots.
+    /// No game data, sockets, timers or external services are required.
+    #[test]
+    fn four_movers_in_a_crowded_area() -> io::Result<()> {
+        let mut state = Snapshot {
+            actor: Some(2),
+            area: 500,
+            area_tag: "village".into(),
+            units: (1..=128)
+                .map(|id| Unit {
+                    id,
+                    tag: format!("creature_{id}"),
+                    template: format!("template_{}", id % 18),
+                    hp: 100.,
+                    stamina: 70.,
+                    speed: 1.,
+                    party: id <= 4,
+                    moving: id <= 4,
+                    position: [id as f32, 1., 0.],
+                    ..Default::default()
+                })
+                .collect(),
+            props: (129..=256)
+                .map(|id| Prop {
+                    id,
+                    tag: format!("prop_{id}"),
+                    template: "chest".into(),
+                    position: [0., id as f32, 0.],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut received = None;
+        let (mut full, mut raw, mut wire) = (0, 0, 0);
+        for frame in 0..300 {
+            state.world_ms = i64::from(frame) * 33;
+            for unit in &mut state.units[..4] {
+                unit.position[1] += 0.1;
+                unit.facing += 0.25;
+            }
+            let (kind, data) = encode_snapshot(received.as_ref(), &state, frame)?;
+            raw += 9 + serde_json::to_vec(&state)?.len();
+            wire += 9 + data.len();
+            let decoded = if kind == DELTA {
+                assert_eq!(data.len(), 16 + 4 * 21);
+                crate::delta::decode(received.as_ref().unwrap(), &data, frame)?
+            } else {
+                full += 1;
+                decode_snapshot(kind, &data)?
+            };
+            assert_eq!(decoded, state);
+            received = Some(decoded);
+        }
+        eprintln!("300 updates, {full} keyframes, {raw} bytes full JSON vs {wire} bytes on stream");
+        assert_eq!(full, 5);
+        assert!(wire < raw / 50);
+        Ok(())
     }
 }

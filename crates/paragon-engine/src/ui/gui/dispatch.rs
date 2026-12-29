@@ -579,7 +579,14 @@ fn dialogue_response(
     In(response): In<usize>,
     dialogue: Option<Res<crate::conversation::dialogue::Dialogue>>,
     mut input: ResMut<crate::conversation::dialogue::DialogueInput>,
+    #[cfg(feature = "coop")] host: Option<ResMut<crate::coop::Hosting>>,
 ) {
+    #[cfg(feature = "coop")]
+    if let (Some(mut host), Some(current)) = (host, dialogue.as_deref())
+        && crate::coop::dialogue::host_action(&mut host, current, response)
+    {
+        return;
+    }
     if dialogue.is_some_and(|d| !d.is_playing()) {
         if input.0.is_some() {
             input.0 = None;

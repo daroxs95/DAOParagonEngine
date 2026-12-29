@@ -54,6 +54,27 @@ pub fn companion_primary_action(f: &mut Game<'_>, actor: u32, target: u32) {
     let kind = get_primary_action_kind(f.world, f.tables, target);
     if matches!(kind, KIND_USE | KIND_TALK | KIND_ATTACK) {
         dispatch_action(f, target, kind, false, &[actor]);
+        if kind == KIND_TALK
+            && let Some(id) = f
+                .world
+                .orders(actor)
+                .and_then(|o| {
+                    o.commands
+                        .iter()
+                        .rev()
+                        .find(|c| c.kind == START_CONVERSATION && c.object(0) == target)
+                })
+                .map(|c| c.id)
+            && let Some(entity) = f.world.entity_of(actor)
+        {
+            f.world
+                .ecs_mut()
+                .entity_mut(entity)
+                .insert(crate::game::carry_out::GuestTalkOrder {
+                    command: id,
+                    peer: None,
+                });
+        }
     }
 }
 

@@ -54,6 +54,7 @@ pub(crate) fn interactive(movie: &str) -> bool {
             | "mainmenu"
             | "optionsmenu"
             | "popuplayer"
+            | "conversation"
     )
 }
 
@@ -127,6 +128,9 @@ fn allowed_screen(name: &str) -> bool {
 pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
     let (path, args) = message.split_once(' ').unwrap_or((message, ""));
     let name = path.strip_prefix("GUI.").unwrap_or(path);
+    if super::dialogue::consume(w.ecs_mut(), name, args) {
+        return true;
+    }
     if let Some(result) = super::leveling::consume(w, tree, name, args) {
         return result;
     }
@@ -156,6 +160,10 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
         "GameModeController.ExitToStartMenu"
         | "GameModeController.ExitToStartMenuMessage"
         | "GameModeController.ShutDownToStartMenuMessage" => {
+            if w.ecs().get_resource::<super::controls::GuestControls>().is_some_and(|c| c.in_place) {
+                // This window owns a front end. Let the usual handler unload the guest world.
+                return false;
+            }
             tree.lock().quit = true;
             true
         }
@@ -194,6 +202,8 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
         | "HideGUIScreen"
         | "GameModeController.HideGUIScreen"
         | "HideGuiScene"
+        // The Escape menu opens this confirmation before it sends QuitGame or ExitToStartMenu.
+        | "ShowDialogBox"
         | "DialogBoxClosed"
         | "DialogBoxClosedMessage"
         | "GameModeController.FindAbilityChains"
@@ -252,6 +262,25 @@ pub(crate) fn consume(w: &mut Rules, tree: &SharedTree, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guest_can_confirm_quitting_and_return_to_an_existing_title_window() {
+        let mut w = Rules::default();
+        let tree = SharedTree::default();
+        tree.lock().full_screens.show_only(Screen::MainMenu);
+        super::super::controls::activate(w.ecs_mut(), true);
+        assert!(interactive("mainmenu") && interactive("popuplayer"));
+        for message in [
+            "GUI.ShowDialogBox",
+            "GUI.InvokeCallback mainmenu _root.DialogBoxCallback0 1",
+            "GUI.DialogBoxClosed",
+            "GameModeController.ExitToStartMenu",
+        ] {
+            assert!(!consume(&mut w, &tree, message), "{message}");
+        }
+        assert!(!tree.lock().quit);
+        assert!(consume(&mut w, &tree, "SaveLoad.SaveGame 1"));
+    }
+
     #[test]
     fn guest_can_open_books_and_escape_without_exposing_campaign_actions() {
         let mut w = Rules::default();

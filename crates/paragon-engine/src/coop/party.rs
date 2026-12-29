@@ -1,4 +1,4 @@
-//! One guest drives a group of existing companions through the game's own player orders. The game,
+//! Each guest drives a group of existing companions through the game's own player orders. The game,
 //! including pathfinding, perception, script events and ability costs, stays on the host.
 
 use bevy::prelude::*;
@@ -80,7 +80,14 @@ struct Member {
     walk: Option<Walk>,
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
+struct Seats(std::collections::BTreeMap<u64, Seat>);
+
+/// The marker also remains available to synchronous interaction handlers
+/// while drive_for has borrowed a seat out of the roster to dispatch orders.
+#[derive(Component)]
+struct GuestPeer(u64);
+
 struct Seat {
     /// Always nonempty. The first member owns the camera, quickbar and targeting cursor.
     members: Vec<Member>,
@@ -103,10 +110,22 @@ impl Seat {
     }
 }
 
-fn available(w: &Rules, id: u32, area: u32) -> bool {
+pub(crate) fn owner(world: &World, actor: u32) -> Option<u64> {
+    if !rules::has_rules(world) {
+        return None;
+    }
+    let w = rules::rules(world);
+    if !GuestControlled::owns(w, actor) {
+        return None;
+    }
+    Some(world.get::<GuestPeer>(w.entity_of(actor)?)?.0)
+}
+
+fn available(w: &Rules, peer: u64, id: u32, area: u32) -> bool {
     let party = w.party_state();
     id != selection::controlled(party)
         && !party.selection.ids().contains(&id)
+        && owner(w.ecs(), id).is_none_or(|other| other == peer)
         && w.activity(id).is_some_and(|a| a.is_active() && !a.destroy_pending)
         && w.creature(id).is_some_and(|c| c.control.controllable)
         && !w.creature_dead(id)
@@ -114,18 +133,37 @@ fn available(w: &Rules, id: u32, area: u32) -> bool {
             .is_some_and(|p| p.area == area && p.position.glam().is_finite())
 }
 
-/// Keep the simulation and visible models near both players alive. Story scenes retain
-/// their own level-of-detail origin. A disconnected guest contributes no extra origin.
-pub(crate) fn guest_focus(w: &Rules) -> Option<paragon_core::math::Vec3> {
-    let seat = w.ecs().get_resource::<Seat>()?;
-    if !w.game_mode_controller().mode().is_explore_or_combat() || !GuestControlled::owns(w, seat.primary()) {
-        return None;
+/// A WASD goal only steers the walker. It is not a clicked destination to mark on the ground.
+pub(super) fn steering(world: &World, actor: u32) -> bool {
+    world.get_resource::<Seats>().is_some_and(|seats| {
+        seats
+            .0
+            .values()
+            .any(|seat| seat.members.iter().any(|m| m.actor == actor && m.walk.is_some()))
+    })
+}
+
+/// Keep models and AI near every guest camera live, except during story scenes.
+pub(crate) fn guest_foci(w: &Rules) -> Vec<paragon_core::math::Vec3> {
+    let Some(seats) = w.ecs().get_resource::<Seats>() else {
+        return Vec::new();
+    };
+    if !w.game_mode_controller().mode().is_explore_or_combat() {
+        return Vec::new();
     }
-    Some(w.place(seat.primary())?.position)
+    seats
+        .0
+        .iter()
+        .filter_map(|(&peer, seat)| {
+            let actor = seat.primary();
+            (owner(w.ecs(), actor) == Some(peer)).then_some(())?;
+            Some(w.place(actor)?.position)
+        })
+        .collect()
 }
 
 /// Re-check the active roster every frame. A host selection (including multi-select) wins.
-fn choose(w: &Rules, area: u32, previous: Option<u32>, cycle: bool) -> Option<u32> {
+fn choose(w: &Rules, peer: u64, area: u32, previous: Option<u32>, cycle: bool) -> Option<u32> {
     let roster = w.party_state().membership.active();
     let start = previous
         .and_then(|id| roster.iter().position(|&m| m == id))
@@ -136,11 +174,11 @@ fn choose(w: &Rules, area: u32, previous: Option<u32>, cycle: bool) -> Option<u3
         .skip(start)
         .take(roster.len())
         .copied()
-        .find(|&id| available(w, id, area))
+        .find(|&id| available(w, peer, id, area))
 }
 
 /// Resolve the same party bar as the native portrait strip, then check ownership here.
-fn requested_companion(w: &Rules, area: u32, slot: u8) -> Result<u32, &'static str> {
+fn requested_companion(w: &Rules, peer: u64, area: u32, slot: u8) -> Result<u32, &'static str> {
     let bar = paragon_core::game::party::party_bar::party_bar(w);
     let Some(&id) = slot.checked_sub(1).and_then(|i| bar.members.get(usize::from(i))) else {
         return Err("Party slot is empty");
@@ -149,7 +187,10 @@ fn requested_companion(w: &Rules, area: u32, slot: u8) -> Result<u32, &'static s
     if id == selection::controlled(party) || party.selection.ids().contains(&id) {
         return Err("Selected by Player 1");
     }
-    if !party.membership.active().contains(&id) || !available(w, id, area) {
+    if owner(w.ecs(), id).is_some_and(|other| other != peer) {
+        return Err("Selected by another guest");
+    }
+    if !party.membership.active().contains(&id) || !available(w, peer, id, area) {
         return Err("Companion unavailable");
     }
     Ok(id)
@@ -363,8 +404,8 @@ fn group_action(
             && (hit.point[2] - at[2]).abs() <= 1.
             && effects_flags(game.world, game.tables, actor) & (FLAG_DISABLE_INPUT | FLAG_MOVEMENT_DISABLED) == 0
         {
-            let run = game.world.party_state().run;
-            follow::guest_group_move(game, Vec3::from_array(hit.point).core(), run, selected);
+            // Native move_click always runs, independent of the host's keyboard walk toggle.
+            follow::guest_group_move(game, Vec3::from_array(hit.point).core(), true, selected);
         }
         return "";
     }
@@ -372,7 +413,20 @@ fn group_action(
     if let Some(target) = input.interact {
         if in_scene(game.world, actor, target) {
             *pending = None;
+            let peer = owner(game.world.ecs(), actor);
             explore_actions::companion_primary_action(game, actor, target);
+            // Attribute the validated talk command now. Its approach may finish
+            // after the guest changes companions or the host changes selection.
+            if let Some(peer) = peer
+                && let Some(entity) = game.world.entity_of(actor)
+                && let Some(mut order) = game
+                    .world
+                    .ecs_mut()
+                    .get_mut::<paragon_core::game::carry_out::GuestTalkOrder>(entity)
+                && order.peer.is_none()
+            {
+                order.peer = Some(peer);
+            }
         }
         return "";
     }
@@ -532,7 +586,37 @@ fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
     }
 }
 
-fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
+fn orders_blocked(world: &World) -> bool {
+    let w = rules::rules(world);
+    // Tactical pause still accepts orders. A menu, dialogue, scripted pause,
+    // checkpoint or cutscene belongs to the campaign and cannot be bypassed.
+    (w.paused() && !w.user_paused())
+        || w.world_held()
+        || !w.game_mode_controller().mode().is_explore_or_combat()
+        || w.game_mode_controller()
+            .requests()
+            .iter()
+            .any(|r| !r.mode.is_explore_or_combat())
+        || world.get_resource::<Dialogue>().is_some_and(Dialogue::is_playing)
+        || world.get_resource::<Cutscenes>().is_some_and(|c| c.playing.is_some())
+}
+
+/// A later peer can pause or resume after this view was built. Sample the
+/// shared simulation again after all peers' orders, just before publication.
+pub(super) fn refresh_pause(world: &World, guest: &mut GuestView) {
+    if guest.actor.is_none() {
+        return;
+    }
+    let w = rules::rules(world);
+    let blocked = orders_blocked(world);
+    guest.paused = blocked || w.paused();
+    guest.tactical_pause = !blocked && w.paused() && w.user_paused();
+    if blocked {
+        guest.status = "Waiting for the host to resume";
+    }
+}
+
+fn view(world: &World, seat: &Seat) -> GuestView {
     let w = rules::rules(world);
     let actor = seat.primary();
     let talks = world.get_resource::<Talks>();
@@ -547,14 +631,7 @@ fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
             })
             .unwrap_or_default()
     };
-    let status = if paused {
-        "Waiting for the host to resume"
-    } else {
-        seat.notice
-            .filter(|&(_, end)| w.world_ms() < end)
-            .map_or("", |(msg, _)| msg)
-    };
-    GuestView {
+    let mut guest = GuestView {
         actor: Some(actor),
         selection: seat.ids().collect(),
         name: name(actor),
@@ -562,26 +639,42 @@ fn view(world: &World, seat: &Seat, paused: bool) -> GuestView {
         hp: w.property(actor, HEALTH, PropertyValue::Current),
         max_hp: w.property(actor, HEALTH, PropertyValue::Total),
         position: w.place(actor).map_or(Vec3::ZERO, |p| to_bevy(p.position.glam())),
-        status,
-        paused: paused || w.paused(),
-        tactical_pause: !paused && w.paused() && w.user_paused(),
+        status: seat
+            .notice
+            .filter(|&(_, end)| w.world_ms() < end)
+            .map_or("", |(msg, _)| msg),
         aim: seat.aim.as_ref().map(|aim| (aim.generation, aim.ability)),
-    }
+        ..Default::default()
+    };
+    refresh_pause(world, &mut guest);
+    guest
 }
 
-fn release(world: &mut World, mut seat: Seat, cancel_walk: bool) {
+fn release_member(world: &mut World, peer: u64, mut member: Member, cancel_walk: bool) {
+    // A replacement world may reuse entity and object IDs. An old seat must
+    // never detach the marker or cancel a walk claimed by a new peer.
+    if world
+        .get::<GuestPeer>(member.entity)
+        .is_none_or(|owner| owner.0 != peer)
+    {
+        return;
+    }
     if cancel_walk {
-        stop(world, &mut seat);
+        stop_member(world, &mut member);
     }
-    for member in seat.members {
-        if let Ok(mut entity) = world.get_entity_mut(member.entity) {
-            entity.remove::<GuestControlled>();
-        }
+    if let Ok(mut entity) = world.get_entity_mut(member.entity) {
+        entity.remove::<(GuestControlled, GuestPeer)>();
     }
 }
 
-fn claim(world: &mut World, actor: u32, entity: Entity) -> Member {
-    world.entity_mut(entity).insert(GuestControlled);
+fn release(world: &mut World, peer: u64, seat: Seat, cancel_walk: bool) {
+    for member in seat.members {
+        release_member(world, peer, member, cancel_walk);
+    }
+}
+
+fn claim(world: &mut World, peer: u64, actor: u32, entity: Entity) -> Member {
+    world.entity_mut(entity).insert((GuestControlled, GuestPeer(peer)));
     // The old follower may still be walking to a formation slot. Preserve other scripted orders.
     let following = moves(rules::rules(world), actor)
         .find(|c| !c.player_issued && c.flag(FLAG_FOLLOW))
@@ -600,6 +693,7 @@ fn claim(world: &mut World, actor: u32, entity: Entity) -> Member {
 /// and promote a surviving group member before falling back to the next free companion.
 fn resolve_group(
     w: &Rules,
+    peer: u64,
     area: u32,
     previous: Option<&Seat>,
     input: GuestInput,
@@ -610,15 +704,15 @@ fn resolve_group(
         |seat| seat.ids().collect(),
     );
     let old = ids.first().copied();
-    ids.retain(|&id| w.party_state().membership.active().contains(&id) && available(w, id, area));
+    ids.retain(|&id| w.party_state().membership.active().contains(&id) && available(w, peer, id, area));
     if ids.is_empty() {
-        ids.extend(choose(w, area, old, false));
+        ids.extend(choose(w, peer, area, old, false));
     }
     if paused {
         return (ids, None);
     }
     if let Some(slot) = input.companion {
-        return match requested_companion(w, area, slot) {
+        return match requested_companion(w, peer, area, slot) {
             Ok(id) if input.action.inclusive => {
                 if let Some(index) = ids.iter().position(|&selected| selected == id) {
                     if ids.len() > 1 {
@@ -634,7 +728,7 @@ fn resolve_group(
         };
     }
     if input.cycle {
-        let next = choose(w, area, old, true);
+        let next = choose(w, peer, area, old, true);
         let reason = (next == old).then_some("No other companion available");
         return (next.into_iter().collect(), reason);
     }
@@ -647,7 +741,7 @@ fn resolve_group(
         if mask & (1 << (slot - 1)) == 0 {
             continue;
         }
-        match requested_companion(w, area, slot) {
+        match requested_companion(w, peer, area, slot) {
             Ok(id) if !selected.contains(&id) => selected.push(id),
             Err(reason) => {
                 blocked.get_or_insert(reason);
@@ -687,9 +781,25 @@ pub(super) fn loading(world: &World) -> bool {
         || rules::rules(world).game_mode_controller().mode() == GameMode::Loading
 }
 
-/// Runs after host input and before the world pass, including during loads and disconnects.
-pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
-    let mut previous = world.remove_resource::<Seat>();
+pub(super) fn release_all(world: &mut World) {
+    let Some(seats) = world.remove_resource::<Seats>() else {
+        return;
+    };
+    let generation = world.get_resource::<rules::RulesReplaced>().map_or(0, |r| r.0);
+    let cancel = !loading(world);
+    for (peer, seat) in seats.0 {
+        let cancel_walk = cancel && seat.generation == generation;
+        release(world, peer, seat, cancel_walk);
+    }
+}
+
+/// Runs once per connected peer after host input and before the world pass.
+/// Remove only the peer being processed so no other player's cursor, target,
+/// held movement or group can be consumed by this input.
+pub(super) fn drive_for(world: &mut World, peer: u64, input: Option<GuestInput>) -> GuestView {
+    let mut previous = world
+        .get_resource_mut::<Seats>()
+        .and_then(|mut seats| seats.0.remove(&peer));
     let waiting = |status| GuestView {
         status,
         paused: true,
@@ -700,7 +810,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
     if loading || input.is_none() || previous.as_ref().is_some_and(|s| s.generation != generation) {
         if let Some(seat) = previous.take() {
             let cancel = !loading && seat.generation == generation;
-            release(world, seat, cancel);
+            release(world, peer, seat, cancel);
         }
         return waiting(if input.is_none() {
             "Disconnected"
@@ -710,21 +820,11 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
     }
     let input = input.unwrap_or_default();
     let w = rules::rules(world);
-    // Tactical pause still accepts orders. A menu, dialogue, scripted pause,
-    // checkpoint or cutscene belongs to the campaign and cannot be bypassed.
-    let paused = (w.paused() && !w.user_paused())
-        || w.world_held()
-        || !w.game_mode_controller().mode().is_explore_or_combat()
-        || w.game_mode_controller()
-            .requests()
-            .iter()
-            .any(|r| !r.mode.is_explore_or_combat())
-        || world.get_resource::<Dialogue>().is_some_and(Dialogue::is_playing)
-        || world.get_resource::<Cutscenes>().is_some_and(|c| c.playing.is_some());
+    let paused = orders_blocked(world);
     let area = selection::get_controlled_creature_area(w);
     let (selected, blocked_switch) = area.map_or_else(
         || (Vec::new(), None),
-        |a| resolve_group(w, a, previous.as_ref(), input, paused),
+        |a| resolve_group(w, peer, a, previous.as_ref(), input, paused),
     );
     let next: Vec<_> = selected
         .into_iter()
@@ -734,7 +834,7 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
         .as_ref()
         .is_some_and(|s| Some(s.area) != area || next.first() != Some(&(s.primary(), s.members[0].entity)));
     if changed && let Some(s) = previous.take() {
-        release(world, s, true);
+        release(world, peer, s, true);
     }
     let (Some(&(actor, _)), Some(area)) = (next.first(), area) else {
         return waiting("Waiting for a companion");
@@ -763,15 +863,12 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
             let member = if let Some(i) = old.iter().position(|m| (m.actor, m.entity) == (id, entity)) {
                 old.swap_remove(i)
             } else {
-                claim(world, id, entity)
+                claim(world, peer, id, entity)
             };
             seat.members.push(member);
         }
-        for mut member in old {
-            stop_member(world, &mut member);
-            if let Ok(mut entity) = world.get_entity_mut(member.entity) {
-                entity.remove::<GuestControlled>();
-            }
+        for member in old {
+            release_member(world, peer, member, true);
         }
     }
     let switching = input.cycle || input.companion.is_some() || input.action.changes_party();
@@ -798,8 +895,8 @@ pub(super) fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
     } else if !changed {
         update(world, &mut seat, input);
     }
-    let result = view(world, &seat, paused);
-    world.insert_resource(seat);
+    let result = view(world, &seat);
+    world.get_resource_or_init::<Seats>().0.insert(peer, seat);
     result
 }
 
@@ -824,6 +921,10 @@ mod tests {
         (w, hero, a, b)
     }
 
+    fn drive(world: &mut World, input: Option<GuestInput>) -> GuestView {
+        drive_for(world, 1, input)
+    }
+
     fn tick(w: &mut Rules) -> GuestView {
         drive(w.ecs_mut(), Some(GuestInput::default()))
     }
@@ -840,6 +941,128 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn publication_reflects_a_later_players_pause_and_resume_for_every_guest() {
+        let (mut w, _, _, _) = party();
+        let join = Some(GuestInput::default());
+        let mut first = drive_for(w.ecs_mut(), 10, join);
+        assert!(!first.paused);
+        w.set_paused(true, true);
+        let second = drive_for(w.ecs_mut(), 20, join);
+        refresh_pause(w.ecs(), &mut first);
+        assert!(first.paused && first.tactical_pause);
+        assert!(second.paused && second.tactical_pause);
+        w.set_paused(false, true);
+        refresh_pause(w.ecs(), &mut first);
+        assert!(!first.paused && !first.tactical_pause);
+        w.set_held(true);
+        refresh_pause(w.ecs(), &mut first);
+        assert!(first.paused && !first.tactical_pause);
+    }
+
+    #[test]
+    fn guests_cannot_claim_each_others_companions_even_on_refresh_or_select_all() {
+        let (mut w, hero, a, b) = party();
+        let join = GuestInput::default();
+        assert_eq!(drive_for(w.ecs_mut(), 10, Some(join)).selection, [a]);
+        let resume = GuestInput {
+            preferred: [Some(a), None, None, None],
+            ..join
+        };
+        assert_eq!(drive_for(w.ecs_mut(), 20, Some(resume)).selection, [b]);
+        assert!(drive_for(w.ecs_mut(), 30, Some(join)).actor.is_none());
+        assert_eq!(owner(w.ecs(), a), Some(10));
+        assert_eq!(owner(w.ecs(), b), Some(20));
+        assert_eq!(owner(w.ecs(), hero), None);
+        for request in [
+            GuestInput { cycle: true, ..join },
+            GuestInput {
+                companion: Some(3),
+                ..join
+            },
+            GuestInput {
+                action: Input {
+                    toggle_all: true,
+                    ..Default::default()
+                },
+                ..join
+            },
+            GuestInput {
+                action: Input {
+                    selection: Some(0b111),
+                    inclusive: true,
+                    ..Default::default()
+                },
+                ..join
+            },
+        ] {
+            assert_eq!(drive_for(w.ecs_mut(), 10, Some(request)).selection, [a]);
+            assert_eq!(owner(w.ecs(), b), Some(20));
+        }
+        selection::set_selection_list(&mut w, &[hero, a], true);
+        assert_eq!(owner(w.ecs(), a), None);
+        assert!(drive_for(w.ecs_mut(), 10, Some(join)).actor.is_none());
+        assert_eq!(drive_for(w.ecs_mut(), 20, Some(join)).selection, [b]);
+        assert_eq!(w.party_state().selection.ids(), &[hero, a]);
+    }
+
+    #[test]
+    fn talk_order_keeps_the_issuing_peer_when_the_companion_changes_hands() {
+        use paragon_core::game::carry_out::GuestTalkOrder;
+        let (mut w, hero, a, b) = party();
+        let join = GuestInput::default();
+        assert_eq!(drive_for(w.ecs_mut(), 10, Some(join)).actor, Some(a));
+        assert_eq!(drive_for(w.ecs_mut(), 20, Some(join)).actor, Some(b));
+        let area = w.place(b).unwrap().area;
+        let target = w.add(ObjectType::Creature, "speaker", "", area, Position::ZERO);
+        w.store_property(target, HEALTH, PropertyValue::Current, 15.);
+        w.get_mut(target).unwrap().dialog.conversation = "greeting".into();
+        let click = Input {
+            caster: Some(b),
+            interact: Some(target),
+            ..Default::default()
+        };
+        act(&mut Game::bare(&mut w), b, None, &mut None, click);
+        let speaker = w.entity_of(b).unwrap();
+        assert_eq!(w.ecs().get::<GuestTalkOrder>(speaker).unwrap().peer, Some(20));
+        assert!(w.ecs().get::<GuestTalkOrder>(w.entity_of(hero).unwrap()).is_none());
+        drive_for(w.ecs_mut(), 20, None);
+        assert_eq!(drive_for(w.ecs_mut(), 30, Some(join)).actor, Some(b));
+        assert_eq!(owner(w.ecs(), b), Some(30));
+        assert_eq!(w.ecs().get::<GuestTalkOrder>(speaker).unwrap().peer, Some(20));
+    }
+
+    #[test]
+    fn disconnect_releases_only_that_guests_walk_and_lod_origin() {
+        let (mut w, _, a, b) = party();
+        w.place_mut(b).unwrap().position = Position::new(50., 1., 3.);
+        let walk = GuestInput {
+            direction: Vec2::X,
+            ..Default::default()
+        };
+        assert_eq!(drive_for(w.ecs_mut(), 10, Some(walk)).actor, Some(a));
+        assert_eq!(drive_for(w.ecs_mut(), 20, Some(walk)).actor, Some(b));
+        assert!(steering(w.ecs(), a) && steering(w.ecs(), b));
+        assert_eq!(
+            guest_foci(&w),
+            [w.place(a).unwrap().position, w.place(b).unwrap().position]
+        );
+        drive_for(w.ecs_mut(), 10, None);
+        assert_eq!(owner(w.ecs(), a), None);
+        assert_eq!(owner(w.ecs(), b), Some(20));
+        assert!(moves(&w, a).next().is_none() && moves(&w, b).next().is_some());
+        assert_eq!(guest_foci(&w), [w.place(b).unwrap().position]);
+        assert_eq!(drive_for(w.ecs_mut(), 30, Some(walk)).actor, Some(a));
+        assert_eq!(owner(w.ecs(), a), Some(30));
+        release_all(w.ecs_mut());
+        assert!(guest_foci(&w).is_empty());
+        for id in [a, b] {
+            assert!(moves(&w, id).next().is_none());
+            assert!(owner(w.ecs(), id).is_none());
+            assert!(!GuestControlled::owns(&w, id));
+        }
     }
 
     #[test]
@@ -908,6 +1131,7 @@ mod tests {
         };
         drive(w.ecs_mut(), Some(movement));
         for id in [a, b] {
+            assert!(steering(w.ecs(), id));
             let walk = moves(&w, id).next().unwrap();
             assert!(walk.player_issued);
             assert_eq!(walk.vectors[0], Position::new(3.5, 2., 3.));
@@ -916,6 +1140,7 @@ mod tests {
         selection::set_selection_list(&mut w, &[hero, b], true);
         assert_eq!(drive(w.ecs_mut(), Some(movement)).selection, [a]);
         assert!(moves(&w, b).next().is_none());
+        assert!(!steering(w.ecs(), b));
         assert!(moves(&w, a).next().is_some());
         drive(w.ecs_mut(), None);
         for id in [a, b] {
@@ -992,7 +1217,7 @@ mod tests {
         assert_eq!(first.position, Vec3::new(1.0, 3.0, -2.0));
         assert_eq!(first.hp, 15.0);
         assert!(GuestControlled::owns(&w, a));
-        assert_eq!(guest_focus(&w), Some(w.place(a).unwrap().position));
+        assert_eq!(guest_foci(&w), [w.place(a).unwrap().position]);
         let cycle = GuestInput {
             cycle: true,
             ..Default::default()
@@ -1009,7 +1234,7 @@ mod tests {
         assert_eq!(tick(&mut w).actor, Some(hero));
         selection::set_selection_list(&mut w, &[b, a, hero], true);
         assert!(tick(&mut w).actor.is_none());
-        assert!(guest_focus(&w).is_none());
+        assert!(guest_foci(&w).is_empty());
         assert_eq!(w.party_state().selection.ids(), &[b, a, hero]);
         assert_eq!(membership::members(&w), [hero, a, b]);
     }
@@ -1122,7 +1347,7 @@ mod tests {
         w.game_mode_controller_mut().set_mode_for_test(GameMode::Dialog);
         let paused = drive(w.ecs_mut(), Some(input));
         assert_eq!(paused.actor, Some(a));
-        assert!(guest_focus(&w).is_none());
+        assert!(guest_foci(&w).is_empty());
         assert!(paused.paused);
         assert!(w.orders(a).unwrap().commands.is_empty());
         w.game_mode_controller_mut().set_mode_for_test(GameMode::Explore);
@@ -1146,11 +1371,11 @@ mod tests {
         let area = w.place(a).unwrap().area;
         let enemy = w.add(ObjectType::Creature, "enemy", "", area, Position::ZERO);
         assert_eq!(tick(&mut w).actor, Some(a));
-        w.ecs_mut().resource_mut::<Seat>().target = Some(enemy);
+        w.ecs_mut().resource_mut::<Seats>().0.get_mut(&1).unwrap().target = Some(enemy);
         w.set_paused(true, false);
         assert!(tick(&mut w).target.is_none());
         w.set_paused(false, true);
-        w.ecs_mut().resource_mut::<Seat>().target = Some(enemy);
+        w.ecs_mut().resource_mut::<Seats>().0.get_mut(&1).unwrap().target = Some(enemy);
         let changed = drive(
             w.ecs_mut(),
             Some(GuestInput {

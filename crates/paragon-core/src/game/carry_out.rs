@@ -38,6 +38,8 @@ pub use sub_actions::{Answer, Entry, SubAction, SubActionList, queue_temporary_t
 pub use talk::TalkApproach;
 #[cfg(test)]
 pub(crate) use talk::{EVENT_TYPE_DIALOGUE, TALK_REACH};
+#[cfg(feature = "coop")]
+pub use talk::{GuestConversation, GuestTalkOrder};
 pub(crate) use talk::{speak_to, talk_approach, talk_waits};
 #[cfg(test)]
 pub(crate) use use_object::USE_INVALID_DATA;

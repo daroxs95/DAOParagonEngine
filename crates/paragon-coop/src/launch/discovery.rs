@@ -20,7 +20,7 @@ use tokio::{
 
 const PORT: u16 = 39773;
 // At least as long as a reply (44 bytes). Never echo requests or proxy a destination.
-const PROBE: &[u8] = b"DAO Paragon / lobby discovery / native-v6 / find";
+const PROBE: &[u8] = b"DAO Paragon / lobby discovery / native-v7 / find";
 const LAN_WAIT: Duration = Duration::from_millis(650);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const RENEW: Duration = Duration::from_secs(18);

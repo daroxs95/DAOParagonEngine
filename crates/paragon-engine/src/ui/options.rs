@@ -138,14 +138,7 @@ pub(crate) fn try_commit_message_to(options: &mut Options, override_path: Option
     Ok(path)
 }
 
-/// Paragon's settings file (`paragon.ini`, `KeyBindings.ini`), beside `override_path` when set or inside
-/// `app_data_dir()` otherwise.
-pub(crate) fn own_settings_file_at(name: &str, override_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = override_path {
-        return path.parent().map(|dir| dir.join(name));
-    }
-    paragon_assets::save::app_data_dir().map(|dir| dir.join(name))
-}
+pub(crate) use paragon_assets::save::own_settings_file_at;
 
 /// One of Paragon's own files written atomically with `text`, its folder made where there is none, returning
 /// any I/O failure to the caller.

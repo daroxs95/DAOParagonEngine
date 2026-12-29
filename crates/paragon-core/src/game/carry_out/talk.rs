@@ -78,6 +78,21 @@ pub(crate) fn talk_waits(world: &World, target: u32, started: &mut bool) -> Resu
 #[cfg(test)]
 pub(crate) const EVENT_TYPE_DIALOGUE: i32 = dialogue_event::KIND;
 
+/// The precise request made by a guest-controlled creature's NPC event. A campaign
+/// script can substitute the hero for the actual speaker in BeginConversation.
+#[cfg(feature = "coop")]
+#[derive(bevy_ecs::resource::Resource)]
+pub struct GuestConversation(pub crate::gui::ConversationRequest, pub u64);
+
+/// Scripted conversations on a guest-controlled creature still belong to the host.
+/// Mark the precise command produced by a companion's primary click.
+#[cfg(feature = "coop")]
+#[derive(bevy_ecs::component::Component)]
+pub struct GuestTalkOrder {
+    pub(crate) command: u64,
+    pub peer: Option<u64>,
+}
+
 /// `CSSubActionHandler::Talk` (sub-action 12, 0x007A3700), second step: EVENT_TYPE_DIALOGUE run on the target's script.
 /// The event is built on a copy of the sub-action's data (`CScriptEvent::CScriptEvent` 0x0069BB30 over
 /// `CDataArrays_copy` 0x00A5B4A0), which is the command's (`StartConversationStart` 0x007452A0): object 0 the target,
@@ -102,6 +117,29 @@ pub(crate) fn speak_to(game: &mut Game<'_>, target: u32, speaker: u32, command: 
         command.objects.clone(),
         command.strings.clone(),
     );
+    #[cfg(feature = "coop")]
+    let before = game
+        .world
+        .entity_of(speaker)
+        .and_then(|entity| game.world.ecs_mut().entity_mut(entity).take::<GuestTalkOrder>())
+        .filter(|order| order.command == command.id)
+        .and_then(|order| order.peer)
+        .map(|peer| (peer, game.world.game_mode_controller().requests().len()));
     crate::scripting::delivery::run_event_script(game, target, e);
+    #[cfg(feature = "coop")]
+    if let Some((peer, before)) = before
+        && let Some(request) = game
+            .world
+            .game_mode_controller()
+            .requests()
+            .iter()
+            .skip(before)
+            .find_map(|r| match &r.data {
+                Some(crate::gui::ModeData::Conversation(c)) if !c.forced && c.owner == target => Some(c.clone()),
+                _ => None,
+            })
+    {
+        game.world.ecs_mut().insert_resource(GuestConversation(request, peer));
+    }
     SUCCESSFUL
 }

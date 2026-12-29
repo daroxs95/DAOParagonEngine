@@ -3,7 +3,6 @@
 use super::{err, slots};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(feature = "internet")]
@@ -78,16 +77,8 @@ fn describe(index: usize, slot: &super::Slot) -> Campaign {
     }
 }
 
-pub(super) fn quiet(game: &mut Command) {
-    game.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        game.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, the game opens its own graphical window.
-    }
-}
-
-pub(super) fn signal(text: &str) -> io::Result<()> {
+#[cfg(feature = "internet")]
+fn signal(text: &str) -> io::Result<()> {
     let mut pipe = io::stdout().lock();
     writeln!(pipe, "{text}")?;
     pipe.flush()
@@ -100,7 +91,7 @@ struct State {
     request: u64,
     displayed: bool,
     answer: u8,
-    occupied: bool,
+    full: bool,
     online: Option<bool>,
     closed: bool,
 }
@@ -133,13 +124,18 @@ impl Room {
         self.state.lock().unwrap().closed
     }
 
-    pub fn update(&self, occupied: bool, accept: bool, decline: bool) -> String {
+    pub fn awaiting_approval(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.request != 0 && state.displayed && state.answer == 0 && !state.closed
+    }
+
+    pub fn update(&self, full: bool, accept: bool, decline: bool) -> String {
         let mut state = self.state.lock().unwrap();
-        state.occupied = occupied;
+        state.full = full;
         if state.closed {
             return "Lobby closed".into();
         }
-        if state.request != 0 && !occupied {
+        if state.request != 0 && !full {
             if state.displayed && state.answer == 0 {
                 state.answer = if decline {
                     2
@@ -195,7 +191,7 @@ fn exchange(port: u16, key: &str, state: &Mutex<State>) -> io::Result<()> {
                 s.answer = 0;
                 s.displayed = false;
             }
-            [s.answer, u8::from(s.occupied)]
+            [s.answer, u8::from(s.full)]
         };
         stream.write_all(&reply)?;
     }
@@ -213,9 +209,12 @@ pub(super) fn join_command(mode: &str, id: Option<String>) -> io::Result<()> {
         return signal("DONE");
     }
     let id = id
-        .filter(|id| mode == "--request" && room_name(id).is_some())
+        .filter(|id| mode == "--join-in-place" && room_name(id).is_some())
         .ok_or_else(|| err("Invalid room"))?;
-    let profile = paragon_assets::profile_folder().ok_or_else(|| err("Missing profile"))?;
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+        return Err(err("Join from the game menu"));
+    }
     let show = |number| {
         let _ = signal(&format!("REQUEST {number}"));
     };
@@ -223,8 +222,10 @@ pub(super) fn join_command(mode: &str, id: Option<String>) -> io::Result<()> {
         Some(ip) => Session::request_lan(&id, ip, show)?,
         None => Session::request(&id, show)?,
     };
-    signal("APPROVED")?;
-    super::run_guest(&invite, &profile, false, Some(port))
+    // Only the parent game receives this local, one-use invitation. Its stdin pipe
+    // keeps the bridge alive until it cancels, goes back to the menu or exits.
+    signal(&format!("APPROVED {port} {}", invite.code()))?;
+    io::stdin().read(&mut [0]).map(|_| ())
 }
 
 #[cfg(feature = "internet")]
@@ -316,7 +317,6 @@ fn approver(pending: Approval) -> Arc<dyn Fn(u16) -> bool + Send + Sync> {
 
 #[cfg(feature = "internet")]
 fn serve_game(stream: &mut TcpStream, listing: super::discovery::Listing, pending: Approval) -> io::Result<()> {
-    let mut opening = None;
     loop {
         let request = pending.lock().unwrap().as_ref().map_or(0, |p| p.0);
         let mut msg = [0u8; 9];
@@ -328,21 +328,16 @@ fn serve_game(stream: &mut TcpStream, listing: super::discovery::Listing, pendin
             return Ok(());
         }
         let full = reply[1] != 0;
-        if full {
-            opening = None;
-        }
         if request != 0 && (reply[0] != 0 || full) {
             let mut slot = pending.lock().unwrap();
             if slot.as_ref().is_some_and(|p| p.0 == request)
                 && let Some((_, tx)) = slot.take()
             {
                 let yes = !full && reply[0] == 1;
-                if tx.send(yes).is_ok() && yes {
-                    opening = Some(Instant::now());
-                }
+                let _ = tx.send(yes);
             }
         }
-        listing.set_open(!full && opening.is_none_or(|t| t.elapsed() > Duration::from_secs(90)));
+        listing.set_open(!full);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -425,7 +420,7 @@ mod tests {
         }
     }
     #[test]
-    fn occupied_and_no_request_never_authorize_a_guest() {
+    fn full_and_no_request_never_authorize_a_guest() {
         let room = Room {
             name: "Raven 0012".into(),
             state: Arc::default(),
@@ -481,36 +476,57 @@ mod tests {
         if std::env::var_os("PARAGON_LOBBY_CAPTURE").is_some() {
             thread::sleep(Duration::from_secs(26));
         }
-        let (tx, rx) = mpsc::channel();
-        let target = id.clone();
-        let guest = thread::spawn(move || {
-            Session::request(&target, |code| {
-                let _ = tx.send(code);
-            })
-        });
-        let number = rx
-            .recv_timeout(Duration::from_secs(45))
-            .expect("Guest did not reach test lobby");
-        let start = Instant::now();
-        while !room.update(false, false, false).contains(&number.to_string()) {
-            assert!(start.elapsed() < Duration::from_secs(4));
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!host.connected());
-        room.update(false, true, false);
-        let (_guest, auth, local) = guest.join().unwrap()?;
-        let (client, _, save) = Client::open(&auth, ip, local)?;
-        assert_eq!(save, payload);
-        room.update(true, false, false);
-        assert!(!visible()?);
-        drop(client);
-        room.update(false, false, false);
-        for _ in 0..5 {
-            if visible()? {
-                break;
+        let mut peers = Vec::new();
+        for player in 2..=4 {
+            let (tx, rx) = mpsc::channel();
+            let target = id.clone();
+            let guest = thread::spawn(move || {
+                Session::request(&target, |code| {
+                    let _ = tx.send(code);
+                })
+            });
+            let number = rx
+                .recv_timeout(Duration::from_secs(45))
+                .expect("Guest did not reach test lobby");
+            let start = Instant::now();
+            while !room.update(host.full(), false, false).contains(&number.to_string()) {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(room.awaiting_approval());
+            assert!(!host.full());
+            room.update(host.full(), true, false);
+            let (bridge, auth, local) = guest.join().unwrap()?;
+            let (client, _, save) = Client::open(&auth, ip, local)?;
+            assert_eq!(client.player_number(), player);
+            assert_eq!(save, payload);
+            peers.push((client, bridge));
+            assert_eq!(host.full(), player == 4);
+            room.update(host.full(), false, false);
+            if !host.full() {
+                assert!(visible()?);
             }
         }
-        assert!(visible()?);
+        // The helper polls its game every 200 ms. A concurrent LAN or directory
+        // response can still reflect the previous capacity during that interval.
+        let await_visibility = |expected| -> io::Result<()> {
+            let start = Instant::now();
+            while visible()? != expected {
+                assert!(start.elapsed() < Duration::from_secs(8), "expected visible={expected}");
+            }
+            Ok(())
+        };
+        await_visibility(false)?;
+        drop(peers.pop());
+        let start = Instant::now();
+        while host.full() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(host.connected());
+        room.update(host.full(), false, false);
+        await_visibility(true)?;
+        drop(peers);
         drop(room);
         game.join().unwrap()?;
         let _ = monitor.join().unwrap();

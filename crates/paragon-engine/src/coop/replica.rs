@@ -1,9 +1,9 @@
 //! The host is the only machine running gameplay. The guest loads the same save and moves its
 //! existing drawings through the normal Place, PlayingRows, selection and camera systems.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use bevy::prelude::*;
-use paragon_coop::{Prop, Snapshot, Unit};
+use paragon_coop::{Input, Prop, Snapshot, Unit};
 use paragon_core::{
     animation::{body_trees, play::Played, playing::PlayingRows},
     game::{
@@ -189,12 +189,16 @@ pub(crate) fn capture(world: &World, actor: Option<u32>, paused: bool) -> Option
 #[derive(Resource, Default)]
 struct Replica {
     generation: u32,
+    frame: Option<Arc<Snapshot>>,
+    actor: Option<u32>,
+    start: Start,
     poses: HashMap<u32, Pose>,
     props: HashMap<u32, u32>,
 }
 
 struct Pose {
     host: u32,
+    motion: Motion,
     drawing: Option<Entity>,
     row: i32,
     plays: u32,
@@ -279,6 +283,8 @@ fn ensure_replica(world: &mut World) {
 pub(crate) fn suspend(world: &mut World) {
     if super::in_play(world) {
         ensure_replica(world);
+        world.resource_mut::<Replica>().frame = None;
+        world.resource_mut::<Replica>().start = Start::Held;
         rules::rules_mut(world).set_paused(true, false);
     }
 }
@@ -363,35 +369,253 @@ fn map_units(w: &Rules, area: u32, units: &[Unit]) -> HashMap<u32, u32> {
     result
 }
 
-fn move_to(w: &mut Rules, id: u32, u: &Unit, alpha: f32) {
-    let Some(place) = w.place(id) else { return };
-    let from = place.position.glam();
-    let to = Vec3::from_array(u.position);
-    let delta = (u.facing - place.facing() + 180.0).rem_euclid(360.0) - 180.0;
-    let d2 = from.distance_squared(to);
-    if d2 == 0.0 && delta.abs() < 0.001 {
-        return;
+// Keep the camera and feet advancing between packets. Chasing a stationary network
+// position with a fresh easing curve every render frame produces a repeated lurch.
+// Only authoritative positions contribute to velocity, even during a local key press.
+#[derive(Clone, Copy)]
+struct Motion {
+    position: Vec3,
+    facing: f32,
+    velocity: Vec3,
+    ahead: f32,
+}
+
+impl Motion {
+    // Bridge a missed 30 Hz update without letting a stalled connection carry an actor away.
+    const MAX_AHEAD: f32 = 0.080;
+
+    fn sample(u: &Unit, last: Option<&Pose>, interval_ms: Option<i64>) -> Self {
+        let position = Vec3::from_array(u.position);
+        let mut velocity = Vec3::ZERO;
+        if u.moving
+            && !u.dead
+            && let Some(previous) = last.map(|p| p.motion)
+            && let Some(interval_ms) = interval_ms
+        {
+            if interval_ms == 0 && position == previous.position {
+                return Self {
+                    facing: u.facing,
+                    ..previous
+                };
+            }
+            if (5..=200).contains(&interval_ms) {
+                let v = (position - previous.position) * (1000.0 / interval_ms as f32);
+                // Abrupt placements, warps and very short samples cannot predict a stride.
+                if v.length_squared() <= 100.0 {
+                    velocity = v;
+                }
+            }
+        }
+        Self {
+            position,
+            facing: u.facing,
+            velocity,
+            ahead: 0.0,
+        }
     }
-    // Smooth only normal traversal. Snap teleports, first observations and the final millimetre.
-    let snap = alpha >= 1.0 || d2 > 9.0;
-    let position = if snap || d2 <= 0.000001 {
-        to
-    } else {
-        from.lerp(to, alpha)
-    };
-    let facing = if snap || delta.abs() < 0.1 {
-        u.facing
-    } else {
-        place.facing() + delta * alpha
-    };
-    if let Some(place) = w.place_mut(id) {
-        place.position = position.core();
-        place.set_facing(facing);
+
+    fn advance(&mut self, w: &mut Rules, id: u32, frame: Option<f32>, fresh: bool) {
+        let dt = frame.unwrap_or_default();
+        let travel = if fresh {
+            dt.min(Self::MAX_AHEAD)
+        } else {
+            let previous = self.ahead;
+            self.ahead = (previous + dt).min(Self::MAX_AHEAD);
+            self.ahead - previous
+        };
+        let Some(place) = w.place(id) else { return };
+        let from = place.position.glam();
+        let to = self.position + self.velocity * self.ahead;
+        let delta = (self.facing - place.facing() + 180.0).rem_euclid(360.0) - 180.0;
+        if from == to && delta.abs() < 0.001 {
+            return;
+        }
+        // Carry constant-speed motion straight through, easing only the correction.
+        // On first observation, pause, teleport or a long stall show the host's exact pose.
+        let snap = frame.is_none() || from.distance_squared(self.position) > 9.0;
+        let alpha = 1.0 - (-24.0 * dt).exp();
+        let predicted = from + self.velocity * travel;
+        let position = if snap {
+            self.position
+        } else if predicted.distance_squared(to) <= 0.000001 {
+            to
+        } else {
+            predicted.lerp(to, alpha)
+        };
+        let facing = if snap || delta.abs() < 0.1 {
+            self.facing
+        } else {
+            place.facing() + delta * alpha
+        };
+        if let Some(place) = w.place_mut(id) {
+            place.position = position.core();
+            place.set_facing(facing);
+        }
     }
 }
 
-fn update_unit(w: &mut Rules, id: u32, u: &Unit, target: Option<u32>, alpha: f32) {
-    move_to(w, id, u, alpha);
+/// Give the lead companion one short, collision-checked step while waiting for
+/// the first host movement sample. A held key cannot extend or renew the step.
+#[derive(Default)]
+enum Start {
+    #[default]
+    Ready,
+    Held,
+    Preview {
+        actor: u32,
+        host: u32,
+        from: Vec3,
+        to: Vec3,
+        direction: Vec2,
+        elapsed: f32,
+    },
+}
+
+impl Start {
+    const DISTANCE: f32 = 0.20;
+    const DURATION: f32 = 0.085;
+
+    fn sample(
+        &mut self,
+        actor: u32,
+        unit: &Unit,
+        direction: Vec2,
+        dt: f32,
+        check: impl FnOnce(Vec3, Vec2) -> Option<Vec3>,
+    ) -> Option<(Vec3, f32)> {
+        let origin = Vec3::from_array(unit.position);
+        if unit.moving || unit.dead || !matches!(unit.action, 0 | 1) || dt > 0.1 {
+            *self = Self::Held;
+            return None;
+        }
+        if matches!(self, Self::Ready) {
+            *self = Self::Held;
+            let to = check(origin, origin.truncate() + direction * Self::DISTANCE)?;
+            *self = Self::Preview {
+                actor,
+                host: unit.id,
+                from: origin,
+                to,
+                direction,
+                elapsed: 0.0,
+            };
+        }
+        let Self::Preview {
+            actor: local,
+            host,
+            from,
+            to,
+            direction: initial,
+            elapsed,
+        } = self
+        else {
+            return None;
+        };
+        *elapsed += dt;
+        if *local != actor || *host != unit.id || *from != origin || initial.dot(direction) < 0.98 || *elapsed > 0.16 {
+            *self = Self::Held;
+            return None;
+        }
+        let progress = (*elapsed / Self::DURATION).min(1.0);
+        let heading = (-initial.x).atan2(initial.y).to_degrees();
+        let turn = (heading - unit.facing + 180.0).rem_euclid(360.0) - 180.0;
+        Some((from.lerp(*to, progress), unit.facing + turn.clamp(-45., 45.) * progress))
+    }
+}
+
+fn clear_step(world: &mut World, actor: u32, from: Vec3, goal: Vec2) -> Option<Vec3> {
+    use paragon_core::{
+        game::effects::{FLAG_DISABLE_INPUT, FLAG_MOVEMENT_DISABLED, queries::effects_flags},
+        world::placement::{controller_stands, controller_wanted},
+    };
+    rules::with_tables(world, |game| {
+        let w = &*game.world;
+        let ground = w.ecs().get_resource::<Ground>()?;
+        let place = w.place(actor)?;
+        if w.world_held()
+            || w.paused()
+            || place.placement.manual
+            || place.position.glam().distance_squared(from) > 0.001
+            || !controller_stands(w, game.tables, actor)
+            || effects_flags(w, game.tables, actor) & (FLAG_DISABLE_INPUT | FLAG_MOVEMENT_DISABLED) != 0
+        {
+            return None;
+        }
+        let floor = ground.ground_height(goal.extend(from.z).to_array())?;
+        if (floor.point[2] - from.z).abs() > 0.10 {
+            return None;
+        }
+        let replica = w.ecs().resource::<Replica>();
+        let nearby: Vec<_> = replica
+            .poses
+            .iter()
+            .filter_map(|(&id, pose)| {
+                let pos = pose.motion.position;
+                (id != actor && pos.distance_squared(from) < 9.0 && controller_stands(w, game.tables, id))
+                    .then(|| (pos.core(), controller_wanted(w, game.tables, id)))
+            })
+            .collect();
+        // Use the ordinary physics sweep, declining slides, falls and steps up.
+        let step = ground.controller_step(
+            from.to_array(),
+            goal.to_array(),
+            controller_wanted(w, game.tables, actor),
+            &nearby,
+            &mut Default::default(),
+            Start::DURATION,
+        );
+        let feet = step.feet.glam();
+        (step.grounded
+            && !step.flags.sides
+            && !step.flags.up
+            && feet.truncate().distance_squared(goal) < 0.0001
+            && (feet.z - from.z).abs() <= 0.10)
+            .then(|| from + (feet - from).clamp_length_max(Start::DISTANCE))
+    })
+}
+
+/// Runs after sampling guest controls. Only the displayed place changes. As
+/// soon as the host moves, or on release or timeout, Motion eases the residual
+/// offset away without ever feeding it back into the authoritative samples.
+pub(super) fn predict_movement(world: &mut World, actor: Option<u32>, state: &Snapshot, keys: Input) {
+    let Some(mut replica) = world.get_resource_mut::<Replica>() else {
+        return;
+    };
+    let Some(direction) = Vec2::from_array(keys.direction()).try_normalize() else {
+        replica.start = Start::Ready;
+        return;
+    };
+    if matches!(replica.start, Start::Held) {
+        return;
+    }
+    let mut start = std::mem::replace(&mut replica.start, Start::Held);
+    let Some(actor) = actor.filter(|id| Some(*id) == replica.actor) else {
+        return;
+    };
+    let Some(host) = replica.poses.get(&actor).map(|p| p.host) else {
+        return;
+    };
+    if state.paused || state.aim.is_some() || state.actor != Some(host) || keys.caster.is_some() || keys.changes_party()
+    {
+        return;
+    }
+    let Some(unit) = state.units.iter().find(|u| u.id == host) else {
+        return;
+    };
+    let Some(dt) = world.get_resource::<Time<Real>>().map(Time::delta_secs) else {
+        return;
+    };
+    if let Some((at, facing)) = start.sample(actor, unit, direction, dt, |from, goal| {
+        clear_step(world, actor, from, goal)
+    }) && let Some(place) = rules::rules_mut(world).place_mut(actor)
+    {
+        place.position = at.core();
+        place.set_facing(facing);
+    }
+    world.resource_mut::<Replica>().start = start;
+}
+
+fn update_unit(w: &mut Rules, id: u32, u: &Unit, target: Option<u32>) {
     // The local room graph still runs after the world pass. Refresh the visibility bit normally
     // written by the full creature update so a guest can see into newly entered rooms.
     let darkness = w.ecs().get_resource::<RoomVisibility>().map_or(Some(0.0), |rooms| {
@@ -443,7 +667,53 @@ fn release_loaded_stance(world: &mut World, drawing: Entity) {
     }
 }
 
-fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Option<&Pose>) -> Pose {
+/// Walking and running belong to the movement graph. A normal action-row
+/// lookup can resolve to the idle replacement or miss the movement-only clip.
+/// Drive just the visible cycle, without advancing another movement controller.
+fn play_stride(world: &mut World, drawing: Entity, row: i32, combat: bool, speed: f32) -> Option<()> {
+    use crate::{creature::clipset::MOVEMENT_ANIMATION, scripting::performer::Performer};
+    let mut body = world.get_entity_mut(drawing).ok()?;
+    let (performer, mut clips, mut player) = body
+        .get_components_mut::<(&Performer, &mut ClipSet, &mut AnimationPlayer)>()
+        .ok()?;
+    let graph = performer.movement.as_ref()?;
+    let combat = combat && graph.combat.is_some();
+    let tree = graph.active(combat);
+    let node = if row == 70 {
+        tree.run.or(tree.walk_forward)
+    } else {
+        tree.walk_forward.or(tree.run)
+    }?;
+    let previous = clips.main().filter(|&n| {
+        graph.exploring.contains_motion_leaf(n)
+            || graph.combat.as_ref().is_some_and(|tree| tree.contains_motion_leaf(n))
+    });
+    let phase = previous.and_then(|n| player.animation(n)).map(|a| a.seek_time());
+    if previous != Some(node) {
+        clips.stop_movement_leaves(&mut player, &[]);
+    }
+    let blend = if phase.is_some() {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(125)
+    };
+    clips.activate_motion(combat, blend);
+    clips
+        .show(&mut player, MOVEMENT_ANIMATION, node, blend, false)
+        .repeat()
+        .set_speed(speed)
+        .set_seek_time(phase.unwrap_or_default());
+    let groups = if Some(node) == tree.run {
+        (0., 1., 0., 0.)
+    } else {
+        (1., 0., 1., 0.)
+    };
+    clips.set_movement_group_state(groups, &[(node, 1.)]);
+    clips.set_movement_leaves(&[node]);
+    Some(())
+}
+
+fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Option<&Pose>, motion: Motion) -> Pose {
     let w = &mut *game.world;
     let row = match u.action {
         0 | 1 if u.dead => 3,
@@ -460,6 +730,7 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
     let body = w.playing_rows(id);
     let pose = Pose {
         host: u.id,
+        motion,
         drawing,
         // A drawing can precede its body on load. Do not cache an unplayed row.
         row: if body.is_some() { row } else { 0 },
@@ -506,6 +777,13 @@ fn animate(game: &mut paragon_core::game::Game<'_>, id: u32, u: &Unit, old: Opti
     }
     if let Some(mut rows) = w.ecs_mut().get_mut::<PlayingRows>(entity) {
         rows.play(row, Some(game.tables));
+        if u.moving
+            && matches!(row, 56 | 70)
+            && let Some(drawing) = drawing
+            && play_stride(w.ecs_mut(), drawing, row, combat_trees, speed).is_some()
+        {
+            return pose;
+        }
         // show_played resolves this row from the local model. Never enqueue a gameplay action,
         // activate an ability, process a hit or integrate root motion in response to a packet.
         if w.ecs().contains_resource::<Messages<Played>>() {
@@ -542,8 +820,42 @@ fn show_selection(w: &mut Rules, lead: u32, group: &[u32]) {
     }
 }
 
+/// Only motion changes between packets. Leave the host's abilities, animation
+/// events, props and ID mapping alone on the intervening render frames.
+pub(super) fn apply_frame(world: &mut World, snapshot: &Arc<Snapshot>) -> Result<Option<u32>, &'static str> {
+    if !super::in_play(world) {
+        return Ok(None);
+    }
+    if let Some(replica) = world.get_resource::<Replica>()
+        && replica.generation == generation(world)
+        && replica.frame.as_ref().is_some_and(|last| Arc::ptr_eq(last, snapshot))
+    {
+        let actor = replica.actor;
+        if !snapshot.paused
+            && let Some(time) = world.get_resource::<Time<Real>>()
+        {
+            let dt = time.delta_secs();
+            world.resource_scope(|world, mut replica: Mut<Replica>| {
+                let w = rules::rules_mut(world);
+                for (&id, pose) in &mut replica.poses {
+                    pose.motion.advance(w, id, Some(dt), false);
+                }
+            });
+        }
+        return Ok(actor);
+    }
+    let actor = apply(world, snapshot)?;
+    if snapshot.units.is_empty() {
+        return Ok(actor);
+    }
+    let mut replica = world.resource_mut::<Replica>();
+    replica.frame = Some(snapshot.clone());
+    replica.actor = actor;
+    Ok(actor)
+}
+
 /// Called on the guest before InputDispatchSet. Returns the LOCAL actor ID for native controls.
-pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32>, &'static str> {
+fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32>, &'static str> {
     if !super::in_play(world) {
         return Ok(None);
     }
@@ -581,13 +893,17 @@ pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32
     };
     let actor = group.first().copied();
     ensure_replica(world);
-    let alpha = if snapshot.paused {
-        1.0
-    } else {
-        world
-            .get_resource::<Time<Real>>()
-            .map_or(1.0, |t| 1.0 - (-28.0 * t.delta_secs()).exp())
-    };
+    let interval_ms = world
+        .resource::<Replica>()
+        .frame
+        .as_ref()
+        .filter(|old| !old.paused && !snapshot.paused)
+        .map(|old| snapshot.world_ms.saturating_sub(old.world_ms))
+        .filter(|ms| (0..=200).contains(ms));
+    let dt = world
+        .get_resource::<Time<Real>>()
+        .map(Time::delta_secs)
+        .filter(|dt| *dt <= 0.2);
     let last = std::mem::take(&mut world.resource_mut::<Replica>().poses);
     let mut poses = HashMap::with_capacity(ids.len());
     let mut props = HashMap::with_capacity(snapshot.props.len());
@@ -611,8 +927,11 @@ pub(crate) fn apply(world: &mut World, snapshot: &Snapshot) -> Result<Option<u32
             let Some(&id) = ids.get(&u.id) else { continue };
             let old = last.get(&id).filter(|p| p.host == u.id);
             let target = u.target.and_then(|t| ids.get(&t).copied());
-            update_unit(game.world, id, u, target, if old.is_none() { 1.0 } else { alpha });
-            poses.insert(id, animate(game, id, u, old));
+            let mut motion = Motion::sample(u, old, interval_ms);
+            let step = dt.filter(|_| old.is_some() && interval_ms.is_some());
+            motion.advance(game.world, id, step, interval_ms != Some(0));
+            update_unit(game.world, id, u, target);
+            poses.insert(id, animate(game, id, u, old, motion));
         }
     });
     world.resource_mut::<Replica>().poses = poses;
@@ -774,6 +1093,62 @@ mod tests {
     }
 
     #[test]
+    fn native_stride_continues_across_packets_and_a_walk_to_run_change() {
+        use crate::creature::anim::{MovementGraph, MovementTreeGroups, MovementTreeNodes};
+        use crate::scripting::performer::Performer;
+        use bevy::animation::RepeatAnimation;
+        let (host, ally, _) = game(false);
+        let (mut guest, local, _) = game(true);
+        let mut graph = AnimationGraph::new();
+        let base = graph.root;
+        let groups = MovementTreeGroups::new(&mut graph, base);
+        let mut tree = MovementTreeNodes::new(groups);
+        let walk = graph.add_clip(Handle::default(), 1., groups.walk_forward);
+        let run = graph.add_clip(Handle::default(), 1., groups.run);
+        tree.walk_forward = Some(walk);
+        tree.run = Some(run);
+        let mut performer = Performer::new(base, Default::default());
+        performer.movement = Some(MovementGraph {
+            exploring: tree,
+            combat: None,
+            strafe_speed: None,
+            strafe_clip_speed: 0.,
+        });
+        let drawing = spawn_drawing(
+            guest.ecs_mut(),
+            local,
+            (performer, AnimationPlayer::default(), ClipSet::default()),
+        );
+        guest.insert_part(local, PlayingRows::default());
+        let mut frame = capture(host.ecs(), Some(ally), false).unwrap();
+        for (index, row) in [56, 56, 70].into_iter().enumerate() {
+            let unit = frame.units.iter_mut().find(|u| u.id == ally).unwrap();
+            unit.action = row;
+            unit.plays += 1;
+            unit.moving = true;
+            unit.speed = 1.25;
+            apply(guest.ecs_mut(), &frame).unwrap();
+            let mut player = guest.ecs_mut().get_mut::<AnimationPlayer>(drawing).unwrap();
+            let node = if row == 56 { walk } else { run };
+            let cycle = player.animation_mut(node).unwrap();
+            assert_eq!(cycle.repeat_mode(), RepeatAnimation::Forever);
+            assert_eq!(cycle.speed(), 1.25);
+            if index > 0 {
+                assert_eq!(cycle.seek_time(), 0.3);
+            }
+            cycle.set_seek_time(0.3);
+        }
+        assert!(
+            guest
+                .ecs()
+                .get::<AnimationPlayer>(drawing)
+                .unwrap()
+                .animation(walk)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn first_frame_clears_a_saved_weapon_draw_and_releases_finished_overlays() {
         use crate::scripting::performer::Performer;
         use bevy::animation::RepeatAnimation;
@@ -901,13 +1276,123 @@ mod tests {
         w.place_mut(ally).unwrap().set_facing(179.0);
         u.position = [2.0, 0.0, 0.0];
         u.facing = -179.0;
-        move_to(&mut w, ally, &u, 0.5);
+        Motion::sample(&u, None, None).advance(&mut w, ally, Some(2.0_f32.ln() / 24.0), true);
         let p = w.place(ally).unwrap();
-        assert_eq!(p.position, Position::new(1.0, 0.0, 0.0));
+        assert!(p.position.distance(Position::new(1.0, 0.0, 0.0)) < 0.0001);
         assert!((p.facing().abs() - 180.0).abs() < 0.01);
         u.position = [25.0, 0.0, 0.0];
-        move_to(&mut w, ally, &u, 0.05);
+        Motion::sample(&u, None, None).advance(&mut w, ally, Some(0.005), true);
         assert_eq!(w.place(ally).unwrap().position, Position::new(25.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn speculative_step_stops_on_acknowledgement_and_never_renews_on_a_held_key() {
+        let (w, id, _) = game(false);
+        let mut unit = capture_unit(&w, w.get(id).unwrap()).unwrap();
+        let flat = |from: Vec3, goal: Vec2| Some(goal.extend(from.z));
+        let mut start = Start::Ready;
+        let first = start.sample(id, &unit, Vec2::X, 0.016, flat).unwrap().0;
+        assert!(first.x > 0.0 && first.x < Start::DISTANCE);
+        unit.position[0] = 0.01;
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, flat).is_none());
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, flat).is_none());
+        let mut start = Start::Ready;
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, |_, _| None).is_none());
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, flat).is_none());
+        let mut start = Start::Ready;
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, flat).is_some());
+        unit.moving = true;
+        assert!(start.sample(id, &unit, Vec2::X, 0.016, flat).is_none());
+    }
+
+    #[test]
+    fn unconfirmed_step_reconciles_to_stationary_host_and_cannot_move_a_paused_guest() {
+        let (mut host, ally, enemy) = game(false);
+        for id in [host.hero(), enemy] {
+            host.place_mut(id).unwrap().position.x = 5.;
+        }
+        let (mut guest, local, _) = game(true);
+        let mut clock = Time::<Real>::default();
+        clock.advance_by(std::time::Duration::from_millis(10));
+        guest.ecs_mut().insert_resource(clock);
+        let mut frame = Arc::new(capture(host.ecs(), Some(ally), false).unwrap());
+        let keys = Input {
+            y: 1.0,
+            ..Default::default()
+        };
+        apply_frame(guest.ecs_mut(), &frame).unwrap();
+        // A missing collision scene cannot authorize even the short visual step.
+        predict_movement(guest.ecs_mut(), Some(local), &frame, keys);
+        assert_eq!(guest.place(local).unwrap().position, Position::ZERO);
+        predict_movement(guest.ecs_mut(), Some(local), &frame, Input::default());
+        guest.ecs_mut().insert_resource(Ground::test_slope(45_f32.to_radians()));
+        predict_movement(guest.ecs_mut(), Some(local), &frame, keys);
+        assert_eq!(guest.place(local).unwrap().position, Position::ZERO);
+        predict_movement(guest.ecs_mut(), Some(local), &frame, Input::default());
+        guest.ecs_mut().insert_resource(Ground::test_slope(0.));
+        for i in 0..80 {
+            apply_frame(guest.ecs_mut(), &frame).unwrap();
+            predict_movement(guest.ecs_mut(), Some(local), &frame, keys);
+            let x = guest.place(local).unwrap().position.x;
+            assert!((0.0..=Start::DISTANCE + 0.0001).contains(&x));
+            if i == 10 {
+                assert!((x - Start::DISTANCE).abs() < 0.01);
+            }
+        }
+        assert_eq!(guest.place(local).unwrap().position, Position::ZERO);
+        assert!(!guest.moving(local));
+        predict_movement(guest.ecs_mut(), Some(local), &frame, Input::default());
+        Arc::make_mut(&mut frame).paused = true;
+        apply_frame(guest.ecs_mut(), &frame).unwrap();
+        predict_movement(guest.ecs_mut(), Some(local), &frame, keys);
+        assert_eq!(guest.place(local).unwrap().position, Position::ZERO);
+    }
+
+    #[test]
+    fn guest_keeps_a_steady_stride_at_render_rate_between_host_packets() {
+        let (host, ally, _) = game(false);
+        let (mut guest, local, _) = game(true);
+        let mut clock = Time::<Real>::default();
+        clock.advance_by(std::time::Duration::from_millis(10));
+        guest.ecs_mut().insert_resource(clock);
+        let mut frame = Arc::new(capture(host.ecs(), Some(ally), false).unwrap());
+        let mut last = 0.0;
+        // A 100 Hz guest following a 25 Hz host at 4 m/s. Introduce a short gap
+        // and a repeated packet, both of which used to stall the camera.
+        for tick in 0..=60 {
+            if tick % 4 == 0 && tick != 44 {
+                let state = Arc::make_mut(&mut frame);
+                state.world_ms = tick * 10;
+                let unit = state.units.iter_mut().find(|u| u.id == ally).unwrap();
+                unit.position[0] = tick as f32 * 0.04;
+                unit.moving = true;
+            } else if tick == 45 {
+                frame = Arc::new((*frame).clone());
+            }
+            assert_eq!(apply_frame(guest.ecs_mut(), &frame), Ok(Some(local)));
+            let x = guest.place(local).unwrap().position.x;
+            if tick > 30 {
+                assert!(
+                    ((x - last) - 0.04).abs() < 0.007,
+                    "uneven stride at {tick}: {last} -> {x}"
+                );
+            }
+            last = x;
+        }
+        // No more packets: prediction is limited even with the movement bit still set.
+        for _ in 0..100 {
+            apply_frame(guest.ecs_mut(), &frame).unwrap();
+        }
+        let held = guest.place(local).unwrap().position.x;
+        assert!(held > 2.4 && held <= 2.4 + Motion::MAX_AHEAD * 4.0 + 0.001);
+
+        let state = Arc::make_mut(&mut frame);
+        state.paused = true;
+        state.world_ms += 20;
+        for _ in 0..5 {
+            apply_frame(guest.ecs_mut(), &frame).unwrap();
+            assert!((guest.place(local).unwrap().position.x - 2.4).abs() < 0.001);
+        }
     }
 
     #[test]

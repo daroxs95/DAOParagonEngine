@@ -1,4 +1,4 @@
-//! Opt-in smoke test for two disposable screenshot windows. Exercise the same
+//! Opt-in smoke tests for disposable screenshot windows. Exercise the same
 //! menu requests as the native GUI, without sending input to the user's desktop.
 use super::{Hosting, Leaving, Mode, Settings, status::Notice};
 use crate::ui::gui::SharedTree;
@@ -10,9 +10,47 @@ use std::time::Instant;
 pub(super) fn install(app: &mut App, mode: &Mode) {
     if !app.world().contains_resource::<SharedTree>()
         || Settings::in_world(app.world()).startup.screenshot.is_none()
-        || std::env::var("PARAGON_COOP_PAIR").as_deref() != Ok("1")
         || std::env::var("PARAGON_COOP_TEST_INPUT").as_deref() != Ok("1")
     {
+        return;
+    }
+    if matches!(mode, Mode::Solo) && std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("join") {
+        let original = Settings::in_world(app.world()).saves_dir.clone();
+        let mut opened = None;
+        let mut requested = false;
+        app.add_systems(Last, move |world: &mut World| {
+            use crate::ui::gui::dispatch;
+            let tree = world.resource::<SharedTree>().clone();
+            if requested && tree.lock().front_end == 0 && super::title::guest::root(world).is_none() {
+                let restored = Settings::in_world(world).saves_dir == original
+                    && !world.contains_resource::<super::controls::GuestControls>();
+                eprintln!("NATIVE join title restored={restored}");
+                requested = false;
+                opened = None;
+            }
+            if requested
+                || !world
+                    .get_resource::<super::controls::GuestControls>()
+                    .is_some_and(|c| c.in_place)
+                || tree.lock().top() != Screen::MainMenu
+            {
+                return;
+            }
+            let since = opened.get_or_insert_with(|| {
+                eprintln!("NATIVE join Escape menu open");
+                Instant::now()
+            });
+            if since.elapsed().as_millis() >= 600 {
+                let handled = dispatch::with_cx(world, &tree, |cx| {
+                    dispatch::dispatch(cx, "GameModeController.ExitToStartMenuMessage")
+                });
+                requested = handled == Some(true) && tree.lock().to_start_menu;
+                eprintln!("NATIVE join return requested={requested}");
+            }
+        });
+        return;
+    }
+    if std::env::var("PARAGON_COOP_PAIR").as_deref() != Ok("1") {
         return;
     }
     let desktop = match std::env::var("PARAGON_COOP_TEST_MENU").as_deref() {
@@ -50,7 +88,7 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
             let mut step = 0;
             app.add_systems(Last, move |host: Option<Res<Hosting>>, tree: Res<SharedTree>| {
                 let Some(host) = host else { return };
-                if host.preferred[0].is_none() || host.connection.is_none() {
+                if host.players.values().all(|p| p.preferred[0].is_none()) {
                     return;
                 }
                 let elapsed = began.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
@@ -67,6 +105,52 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
             });
         }
     }
+}
+
+/// Simulate a pick near the actor on the loaded area's own collision and walk grid.
+/// The test never depends on which window has focus or on the desktop cursor.
+pub(super) fn join_ground(world: &World, actor: u32) -> crate::input::UnderCursor {
+    use crate::{
+        input::UnderCursor,
+        movement::{ground::Ground, walk::shown_grid_in, walkgrid::SceneOf},
+        vector::ToGlam,
+    };
+    let w = super::rules::rules(world);
+    let Some(place) = w.place(actor) else {
+        return UnderCursor::Nothing;
+    };
+    let Some(ground) = world.get_resource::<Ground>() else {
+        return UnderCursor::Nothing;
+    };
+    let install = world.resource::<crate::world::level::Install>();
+    let tables = crate::scripting::install_data::InstallData::new(&install.0, None);
+    let probe = paragon_core::world::placement::safe_probe(w, &tables, actor, false);
+    let grid = shown_grid_in(world);
+    let yaw = world.resource::<crate::camera::GameCamera>().heading();
+    for radius in [2.5, 1.5, 0.8] {
+        for i in 0..8 {
+            let direction = Vec2::from_angle(yaw + std::f32::consts::FRAC_PI_4 * i as f32);
+            let at = place.position.glam() + (direction * radius).extend(0.);
+            if let Some(hit) = ground.ground_height(at.to_array())
+                && (hit.point[2] - at.z).abs() <= 1.
+                && grid.is_none_or(|g| {
+                    g.is_location_safe_in(
+                        Some(&SceneOf(Some(ground))),
+                        paragon_core::math::Vec3::from_array(hit.point),
+                        &probe,
+                    )
+                })
+            {
+                return UnderCursor::Ground {
+                    at: Vec3::from_array(hit.point),
+                    walkable: true,
+                    can_move: true,
+                };
+            }
+        }
+    }
+    eprintln!("NATIVE join no walkable ground near actor");
+    UnderCursor::Nothing
 }
 
 // Run only on a disposable two-window profile. Drive the inventory through
@@ -138,7 +222,9 @@ fn save_and_reload(world: &mut World, mut test: Local<SaveTest>) {
         return;
     }
     if test.actor.is_none() {
-        test.actor = world.get_resource::<Hosting>().and_then(|host| host.preferred[0]);
+        test.actor = world
+            .get_resource::<Hosting>()
+            .and_then(|host| host.players.values().find_map(|p| p.preferred[0]));
     }
     let Some(actor) = test.actor else { return };
     let age = test.start.get_or_insert_with(Instant::now).elapsed().as_secs();

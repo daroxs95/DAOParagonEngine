@@ -59,6 +59,10 @@ pub fn build_app(mods: &[&dyn paragon_plugin::ParagonMod]) -> Result<App, String
     window::fit_coop_startup(&mut options, settings.startup.window_size.as_deref());
     let warm = warm_up(index.clone());
     let (level, area) = read_area(&index, level, loaded.as_ref(), &settings);
+    #[cfg(feature = "coop")]
+    if matches!(&multiplayer, crate::coop::Mode::Guest(..)) && area.is_none() {
+        return Err("Cannot load the host's area. Check the game installation and required DLC.".into());
+    }
     let materials = read_materials(&game, &settings)?;
     let area_grade = area_grade(&index, area.as_ref(), settings.startup.area_id);
     // The talk tables before the world: a load reads the journal's texts (save::savegame::world_from_save).

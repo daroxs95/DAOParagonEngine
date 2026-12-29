@@ -174,6 +174,48 @@ pub fn app_data_dir() -> Option<PathBuf> {
     app_data_dir_for(CURRENT_PLATFORM, |key| std::env::var_os(key))
 }
 
+/// Paragon's settings file (`paragon.ini`, `KeyBindings.ini`), beside `override_path` when set or inside
+/// `app_data_dir()` otherwise.
+pub fn own_settings_file_at(name: &str, override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return path.parent().map(|dir| dir.join(name));
+    }
+    app_data_dir().map(|dir| dir.join(name))
+}
+
+pub fn paragon_ini_path(options_file: Option<&Path>) -> Option<PathBuf> {
+    own_settings_file_at("paragon.ini", options_file)
+}
+
+/// Reads `[Launcher] GameDir` from `paragon.ini` (respecting `PARAGON_OPTIONS`),
+/// returning `None` when the file, section, or key is absent or empty.
+pub fn read_launcher_game_dir(options_file: Option<&Path>) -> Option<PathBuf> {
+    read_launcher_value(options_file, "GameDir").map(PathBuf::from)
+}
+
+pub fn read_launcher_value(options_file: Option<&Path>, name: &str) -> Option<String> {
+    let ini_text = std::fs::read_to_string(paragon_ini_path(options_file)?).ok()?;
+    let mut in_launcher = false;
+    for raw_line in ini_text.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(str::trim) {
+            in_launcher = header.eq_ignore_ascii_case("Launcher");
+            continue;
+        }
+        if in_launcher
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case(name)
+        {
+            let trimmed = value.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+    }
+    None
+}
+
 /// Copies a directory tree into `dst`, never overwriting existing files in `dst`.
 fn copy_missing_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;

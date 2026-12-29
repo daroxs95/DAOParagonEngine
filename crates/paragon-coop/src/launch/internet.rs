@@ -25,8 +25,8 @@ use tokio::{
 };
 
 pub(super) const PREFIX: &str = "DAO3:";
-const ALPN: &[u8] = b"paragon/dao/native/6";
-const LOBBY_ALPN: &[u8] = b"paragon/dao/lobby/6";
+const ALPN: &[u8] = b"paragon/dao/native/7";
+const LOBBY_ALPN: &[u8] = b"paragon/dao/lobby/7";
 const LAN_PORT: u16 = 39775;
 const APPROVAL: Duration = Duration::from_secs(45);
 type Approve = Arc<dyn Fn(u16) -> bool + Send + Sync>;
@@ -328,7 +328,7 @@ async fn request_seat(endpoint: &Endpoint, addr: EndpointAddr, show: impl FnOnce
 }
 
 async fn serve_lobby(endpoint: Endpoint, host: Invite, game_port: u16, approve: Approve) {
-    // Allow a few handshakes but only one pending prompt or active guest.
+    // Only one approval prompt at a time. Established players retain separate connections.
     let pending = Arc::new(Semaphore::new(4));
     let seat = Arc::new(Semaphore::new(1));
     while let Some(incoming) = endpoint.accept().await {
@@ -373,7 +373,7 @@ async fn lobby_bridge(
         .map_err(io::Error::other)?;
     // Keep ownership even while a blocking approval callback is winding down.
     // A delayed approval can never be used by a different connection.
-    let (accepted, _seat) = timeout(APPROVAL, tokio::task::spawn_blocking(move || (approve(number), permit)))
+    let (accepted, approval) = timeout(APPROVAL, tokio::task::spawn_blocking(move || (approve(number), permit)))
         .await
         .map_err(|_| err("Host approval timed out"))?
         .map_err(|_| err("Unable to request approval"))?;
@@ -388,11 +388,11 @@ async fn lobby_bridge(
         .write_all(guest.key.as_bytes())
         .await
         .map_err(io::Error::other)?;
-    forward_to_game(link, &guest, host, game_port).await
+    forward_to_game(link, &guest, host, game_port, Some(approval)).await
 }
 
 async fn serve(endpoint: Endpoint, invite: Invite, game_port: u16) {
-    // Limit incomplete handshakes. The game itself owns the single guest seat.
+    // Limit incomplete handshakes. The game owns the available guest seats.
     let permits = Arc::new(Semaphore::new(4));
     while let Some(incoming) = endpoint.accept().await {
         let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -425,10 +425,16 @@ async fn host_bridge(incoming: Incoming, invite: &Invite, game_port: u16) -> io:
     })
     .await
     .map_err(|_| err("Guest connection timed out"))??;
-    forward_to_game(peer, invite, invite, game_port).await
+    forward_to_game(peer, invite, invite, game_port, None).await
 }
 
-async fn forward_to_game(mut peer: Link, guest: &Invite, host: &Invite, game_port: u16) -> io::Result<()> {
+async fn forward_to_game(
+    mut peer: Link,
+    guest: &Invite,
+    host: &Invite,
+    game_port: u16,
+    approval: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     // Do not open the game socket before validating both the invite and a
     // complete native greeting. The game checks the greeting again.
@@ -444,6 +450,7 @@ async fn forward_to_game(mut peer: Link, guest: &Invite, host: &Invite, game_por
     let mut game = TcpStream::connect((LOCAL, game_port)).await?;
     game.set_nodelay(true)?;
     game.write_all(&hello).await?;
+    drop(approval);
     pump(game, peer).await
 }
 

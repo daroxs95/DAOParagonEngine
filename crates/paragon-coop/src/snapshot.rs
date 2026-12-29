@@ -7,12 +7,16 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    /// An NPC conversation is a presentation-only frame, without a playable world.
+    pub dialogue: Option<DialogueView>,
     pub area: u32,
     pub area_tag: String,
     /// Host ID, resolved to a local active companion by the guest.
     pub actor: Option<u32>,
     /// Controlled party members by host ID, primary actor first. Empty means the actor alone.
     pub selection: Vec<u32>,
+    /// Click-to-move destinations for the selected guest group, in host coordinates.
+    pub destinations: Vec<(u32, [f32; 3])>,
     /// Most recent equipment request and its authoritative outcome.
     pub equipment: Option<(u32, super::EquipmentResult)>,
     /// Host-issued targeting generation and the ability to aim on the guest's own cursor.
@@ -28,6 +32,53 @@ pub struct Snapshot {
     pub world_ms: i64,
     pub units: Vec<Unit>,
     pub props: Vec<Prop>,
+}
+
+/// Only display text and the visible reply order cross the connection. In particular,
+/// the guest never loads a conversation file or runs a condition or action script.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogueView {
+    pub generation: u32,
+    pub guest_turn: bool,
+    /// Display numbers only. The server decides ownership by connection ID.
+    pub speaker: u8,
+    pub viewer: u8,
+    /// One non-binding suggestion per player, indexed by player number minus one.
+    pub votes: [Option<u8>; 4],
+    pub line: String,
+    pub replies: Vec<String>,
+}
+
+impl DialogueView {
+    pub const MAX_REPLIES: u8 = 32;
+    pub const MAX_TEXT: usize = 4096;
+
+    fn valid(&self) -> bool {
+        self.generation != 0
+            && (1..=4).contains(&self.speaker)
+            && (2..=4).contains(&self.viewer)
+            && self.guest_turn == (self.viewer == self.speaker)
+            && self
+                .votes
+                .iter()
+                .enumerate()
+                .all(|(i, vote)| vote.is_none_or(|n| i + 1 != usize::from(self.speaker) && self.visible(n)))
+            && label(&self.line, Self::MAX_TEXT)
+            && self.replies.len() <= usize::from(Self::MAX_REPLIES)
+            && self.replies.iter().all(|text| label(text, Self::MAX_TEXT))
+    }
+
+    pub fn visible(&self, choice: u8) -> bool {
+        choice
+            .checked_sub(1)
+            .and_then(|i| self.replies.get(usize::from(i)))
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn accepts(&self, (generation, choice): (u32, u8)) -> bool {
+        self.generation == generation && ((self.guest_turn && choice == 0) || self.visible(choice))
+    }
 }
 
 /// A door or placeable to match against existing objects in the guest area.
@@ -145,7 +196,9 @@ impl Snapshot {
 
     /// A disconnected or loading host may send an empty snapshot without a controlled actor.
     pub fn valid(&self) -> bool {
-        if self.units.len() > Self::MAX_UNITS
+        if self.dialogue.as_ref().is_some_and(|view| {
+            !view.valid() || self.actor.is_some() || !self.units.is_empty() || !self.props.is_empty()
+        }) || self.units.len() > Self::MAX_UNITS
             || self.equipment.is_some_and(|(seq, result)| {
                 seq == 0
                     || (result.done && result.flash_full)
@@ -167,6 +220,15 @@ impl Snapshot {
         }
         let selected = self.selected();
         if selected.len() > 4 || selected.first().copied() != self.actor {
+            return false;
+        }
+        if self.destinations.len() > selected.len()
+            || self.destinations.iter().enumerate().any(|(i, (id, point))| {
+                !selected.contains(id)
+                    || self.destinations[..i].iter().any(|(other, _)| other == id)
+                    || !point.iter().all(|n| n.abs() <= 1_000_000.0)
+            })
+        {
             return false;
         }
         let mut ids = HashSet::with_capacity(self.units.len() + self.props.len());
@@ -192,6 +254,29 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destinations_are_finite_and_unique_per_selected_member() {
+        let mut frame = Snapshot {
+            actor: Some(1),
+            selection: vec![1, 2],
+            units: (1..=3)
+                .map(|id| Unit {
+                    id,
+                    hp: 10.,
+                    party: true,
+                    ..Default::default()
+                })
+                .collect(),
+            destinations: vec![(1, [1.; 3]), (2, [2.; 3])],
+            ..Default::default()
+        };
+        assert!(frame.valid());
+        for invalid in [(1, [0.; 3]), (3, [0.; 3]), (2, [f32::NAN; 3]), (2, [1_000_001.; 3])] {
+            frame.destinations[1] = invalid;
+            assert!(!frame.valid());
+        }
+    }
 
     #[test]
     fn only_a_living_party_member_can_hold_the_guest_seat() {

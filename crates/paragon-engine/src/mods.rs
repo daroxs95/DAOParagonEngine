@@ -52,6 +52,8 @@ impl Plugin for ModsHostPlugin {
             )
                 .chain(),
         );
+        #[cfg(feature = "gui")]
+        app.add_systems(First, crate::ui::content::flush_pending_mod_toggles);
         app.init_schedule(cosave::ModSaveCaptureSchedule)
             .init_resource::<native_options::NativeOptionsHostState>()
             .add_systems(PostStartup, cosave::migrate_capture_systems)
@@ -105,7 +107,6 @@ impl Plugin for ModsHostPlugin {
                     .run_if(paragon_plugin::hooks::on_save_restore)
                     .after(ModStage::OnSaveRestore),
             )
-            .add_systems(First, crate::ui::content::flush_pending_mod_toggles)
             .add_systems(
                 Update,
                 (

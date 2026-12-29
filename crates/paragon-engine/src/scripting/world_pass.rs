@@ -273,7 +273,7 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
         return;
     }
     // The guest still needs the mode switch at the head of the frame to enter
-    // and leave its local book and Escape menu. Run only the head while the GUI
+    // and leave its local book, Escape menu and session. Run only the head while the GUI
     // owns the frame, never a second campaign simulation behind those screens.
     #[cfg(all(feature = "coop", feature = "gui"))]
     if world.contains_resource::<crate::coop::controls::GuestControls>() {
@@ -284,7 +284,7 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
                 && modes
                     .requests()
                     .iter()
-                    .any(|request| matches!(request.mode, GameMode::Gui | GameMode::CharGen)))
+                    .any(|request| matches!(request.mode, GameMode::Gui | GameMode::CharGen | GameMode::Pregame)))
         {
             let run = begin(world);
             if let Some(switch) = run.switched() {

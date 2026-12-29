@@ -237,7 +237,11 @@ impl FrameHost for ModeHost<'_> {
             t.pregame_credits_module = i.pregame.credits_module.clone();
         }
         crate::ui::saves::close_screens(world);
-        match crate::save::savegame::loading::start_over(world) {
+        let result = crate::save::savegame::loading::start_over(world);
+        // Restore the original achievement records after the module swap, before the catalog refreshes.
+        #[cfg(feature = "coop")]
+        crate::coop::title::guest::restore(world);
+        match result {
             Ok(()) => {
                 let mut t = tree.lock();
                 t.front_end = 0;

@@ -11,6 +11,8 @@ use paragon_coop::{AimPick, Input};
 use paragon_core::game::{combat, party::selection};
 use paragon_core::gui::controller::ControllerPreference;
 use paragon_core::input::{bindings::held_cursor_point, tables::NumberedInput};
+use paragon_core::math::Vec3 as Position;
+use std::time::{Duration, Instant};
 
 use crate::camera::GameCamera;
 use crate::input::{
@@ -19,7 +21,7 @@ use crate::input::{
     controls::{DragBox, Pointer},
 };
 use crate::scripting::rules;
-use crate::vector::ToGlam;
+use crate::vector::{ToCore, ToGlam};
 
 const SHORTCUTS: [KeyCode; 10] = [
     KeyCode::Digit1,
@@ -37,6 +39,12 @@ const SHORTCUTS: [KeyCode; 10] = [
 /// One native guest only. Other modes never install this resource.
 #[derive(Resource, Default)]
 pub(crate) struct GuestControls {
+    pub(super) in_place: bool,
+    previous_controller: Option<ControllerPreference>,
+    exit: bool,
+    /// Presentation only. The guest must never queue a move in its copy of the campaign.
+    markers: Vec<(u32, Position)>,
+    previewed: Option<Instant>,
     held: ButtonInput<KeyCode>,
     buttons: ButtonInput<MouseButton>,
     /// This frame's keys, consumed once by the network driver.
@@ -64,6 +72,65 @@ pub(crate) struct GuestControls {
     clicked_pick: Option<(u32, AimPick)>,
     test: Option<Playback>,
     playing: bool,
+}
+
+/// Read each guest member's actual formation slot without changing the host's selection.
+/// WASD also uses short move orders internally, but has no fixed destination.
+pub(super) fn destinations(world: &World, selected: &[u32]) -> Vec<(u32, [f32; 3])> {
+    let game = rules::rules(world);
+    selected
+        .iter()
+        .copied()
+        .filter(|&id| !super::party::steering(world, id))
+        .filter_map(|id| {
+            let at = paragon_core::game::move_marker::get_move_to_location_target(game, id)?.to_array();
+            at.iter().all(|n| n.abs() <= 1_000_000.).then_some((id, at))
+        })
+        .collect()
+}
+
+/// Ignore an older point still in flight immediately after a click. A rejected or lost
+/// request expires on the real clock, even during tactical pause.
+pub(super) fn sync_destinations(world: &mut World, state: &paragon_coop::Snapshot) {
+    let controls = world.resource::<GuestControls>();
+    if controls.markers.is_empty() && state.destinations.is_empty() {
+        return;
+    }
+    if controls
+        .previewed
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+        && let Some(&(id, requested)) = controls.markers.first()
+        && state.accepts_input()
+        && super::replica::host_id(world, id) == state.actor
+        && !state.destinations.iter().any(|&(actor, point)| {
+            Some(actor) == state.actor
+                && Vec3::from_array(point)
+                    .truncate()
+                    .distance_squared(requested.glam().truncate())
+                    < 0.01
+        })
+    {
+        return;
+    }
+    let mut markers = std::mem::take(&mut world.resource_mut::<GuestControls>().markers);
+    markers.clear();
+    for &local in rules::rules(world).party_state().selection.ids() {
+        if let Some(host) = super::replica::host_id(world, local)
+            && let Some(&(_, at)) = state.destinations.iter().find(|(id, _)| *id == host)
+        {
+            markers.push((local, Vec3::from_array(at).core()));
+        }
+    }
+    let mut controls = world.resource_mut::<GuestControls>();
+    if controls.previewed.is_some() && controls.test.as_ref().is_some_and(|t| t.join) {
+        eprintln!("NATIVE join host markers={markers:?}");
+    }
+    controls.previewed = None;
+    controls.markers = markers;
+}
+
+pub(crate) fn move_markers(world: &World) -> Option<&[(u32, Position)]> {
+    world.get_resource::<GuestControls>().map(|c| c.markers.as_slice())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,14 +217,29 @@ fn aim_pick(world: &World, under: UnderCursor) -> Option<AimPick> {
 }
 
 pub(super) fn install(app: &mut App) {
+    app.configure_sets(PreUpdate, InputSet::Read.run_if(not(resource_exists::<GuestControls>)))
+        .add_systems(
+            PreUpdate,
+            capture
+                .run_if(resource_exists::<GuestControls>)
+                .after(bevy::input::InputSystems)
+                .before(InputSet::Read)
+                .before(crate::input::controller::poll_controller),
+        );
+}
+
+pub(super) fn activate(world: &mut World, in_place: bool) {
     // The test is available only in the engine's opt-in screenshot-and-exit mode.
     let playback = std::env::var_os("PARAGON_SCREENSHOT").is_some()
         && std::env::var("PARAGON_COOP_TEST_INPUT").as_deref() == Ok("1");
-    if let Some(mut controller) = app.world_mut().get_resource_mut::<ControllerConfig>() {
-        controller.preference = ControllerPreference::Disabled;
-    }
-    app.insert_resource(GuestControls {
+    let previous_controller = world
+        .get_resource_mut::<ControllerConfig>()
+        .map(|mut controller| std::mem::replace(&mut controller.preference, ControllerPreference::Disabled));
+    world.insert_resource(GuestControls {
+        in_place,
+        previous_controller,
         test: playback.then(|| Playback {
+            join: in_place && std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("join"),
             books: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("guest"),
             pointer: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("pointer"),
             targeting: std::env::var("PARAGON_COOP_TEST_MENU").as_deref() == Ok("targeting"),
@@ -166,15 +248,20 @@ pub(super) fn install(app: &mut App) {
             ..default()
         }),
         ..default()
-    })
-    .configure_sets(PreUpdate, InputSet::Read.run_if(|| false))
-    .add_systems(
-        PreUpdate,
-        capture
-            .after(bevy::input::InputSystems)
-            .before(InputSet::Read)
-            .before(crate::input::controller::poll_controller),
-    );
+    });
+}
+
+pub(super) fn deactivate(world: &mut World) {
+    sync_aim(world, None, None);
+    #[cfg(feature = "gui")]
+    world.remove_resource::<super::dialogue::GuestDialogue>();
+    if let Some(preference) = world
+        .remove_resource::<GuestControls>()
+        .and_then(|c| c.previous_controller)
+        && let Some(mut controller) = world.get_resource_mut::<ControllerConfig>()
+    {
+        controller.preference = preference;
+    }
 }
 
 /// Reproduce a short sequence on a hidden test window without controlling the user's
@@ -182,6 +269,7 @@ pub(super) fn install(app: &mut App) {
 #[derive(Default)]
 struct Playback {
     elapsed: f32,
+    join: bool,
     books: bool,
     pointer: bool,
     targeting: bool,
@@ -194,6 +282,19 @@ impl Playback {
         let before = self.elapsed;
         self.elapsed += seconds.min(0.1);
         keys.reset_all();
+        if self.join {
+            if (2.0..4.5).contains(&self.elapsed) {
+                keys.press(KeyCode::KeyW);
+                if before < 2.0 {
+                    eprintln!("NATIVE join walking");
+                }
+            }
+            if before < 5.0 && self.elapsed >= 5.0 {
+                keys.press(KeyCode::Escape);
+                eprintln!("NATIVE join Escape");
+            }
+            return;
+        }
         if self.group {
             if (6.0..7.5).contains(&self.elapsed) || (13.5..14.6).contains(&self.elapsed) {
                 keys.press(KeyCode::KeyW);
@@ -301,6 +402,10 @@ pub(super) fn test_slot(world: &mut World, slot: u8) {
 }
 
 impl GuestControls {
+    pub(crate) fn picking_destination(&self) -> bool {
+        self.click && self.aim.is_none()
+    }
+
     #[cfg(feature = "gui")]
     pub(crate) fn menu_mouse_down(&self) -> bool {
         !self.box_press && self.buttons.pressed(MouseButton::Left)
@@ -320,10 +425,17 @@ impl GuestControls {
         let mut unfocused = !focused;
         for event in events {
             match event {
+                WindowEvent::WindowCloseRequested(_) => self.exit = true,
                 WindowEvent::WindowFocused(f) if !f.focused => unfocused = true,
                 WindowEvent::KeyboardInput(k) if !k.repeat => {
                     if k.state.is_pressed() {
                         self.held.press(k.key_code);
+                        // Keep the OS quit shortcuts available while gameplay input is blocked,
+                        // including during checkpoints, menus and host pauses.
+                        self.exit |= (k.key_code == KeyCode::F4 && self.force_self())
+                            || (cfg!(target_os = "macos")
+                                && k.key_code == KeyCode::KeyQ
+                                && self.held.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]));
                     } else {
                         self.held.release(k.key_code);
                     }
@@ -344,7 +456,12 @@ impl GuestControls {
                 self.buttons.reset_all();
             }
             let advance = self.playing || ((test.books || test.pointer || test.targeting) && test.elapsed > 0.);
+            let before = test.elapsed;
             test.step(&mut self.held, if advance { seconds } else { 0.0 }, self.aim.is_some());
+            if test.join && before < 0.6 && test.elapsed >= 0.6 {
+                self.buttons.press(MouseButton::Right);
+                self.buttons.release(MouseButton::Right);
+            }
             unfocused = false;
             wheel = 0.0;
         }
@@ -478,15 +595,21 @@ fn capture(
     mut devices: Devices,
     mut inputs: ResMut<Inputs>,
     mut messages: MessageWriter<KeyMessage>,
+    mut exit: MessageWriter<AppExit>,
     camera: Option<Res<GameCamera>>,
     mut drag: Option<ResMut<DragBox>>,
     hover: Option<Res<crate::ui::hud::PointerOverGui>>,
     time: Res<Time<Real>>,
     #[cfg(feature = "gui")] tree: Option<Res<crate::ui::gui::SharedTree>>,
+    #[cfg(feature = "gui")] mut dialogue: Option<ResMut<super::dialogue::GuestDialogue>>,
     #[cfg(feature = "gui")] mut commands: Commands,
 ) {
     let focused = devices.pointer.focused();
     let wheel = controls.read(devices.events.read(), focused, time.delta_secs());
+    if std::mem::take(&mut controls.exit) {
+        exit.write(AppExit::Success);
+        return;
+    }
     #[cfg(feature = "gui")]
     if let Some(test) = controls.test.as_ref().filter(|test| test.pointer || test.targeting) {
         let elapsed = test.elapsed;
@@ -543,6 +666,9 @@ fn capture(
             );
         }
         if controls.enabled && t.front_end == 2 && !t.loading_up && !dragging {
+            if !menu && let Some(ref mut view) = dialogue {
+                view.keys(&controls.held);
+            }
             let cancel = !menu && controls.aim.is_some() && controls.held.just_pressed(KeyCode::Escape);
             if !cancel
                 && !controls.force_self()
@@ -667,6 +793,15 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
     let over_gui = world
         .get_resource::<crate::ui::hud::PointerOverGui>()
         .is_some_and(|gui| gui.over);
+    #[cfg(feature = "gui")]
+    let (pick, over_gui) = if let Some(actor) = actor
+        && world.resource::<GuestControls>().click
+        && world.resource::<GuestControls>().test.as_ref().is_some_and(|t| t.join)
+    {
+        (super::menu_test::join_ground(world, actor.id), false)
+    } else {
+        (pick, over_gui)
+    };
     let hostile = match (actor, pick) {
         (Some(actor), UnderCursor::Object(target)) if world.resource::<GuestControls>().click => {
             !rules::rules(world).creature_dead(target) && combat::hostile_to(rules::rules(world), target, actor.id)
@@ -709,6 +844,10 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
         controls.click_force_self = controls.force_self();
     }
     if !controls.playing {
+        if !can_act {
+            controls.markers.clear();
+            controls.previewed = None;
+        }
         return Input::default();
     }
     input.yaw = yaw;
@@ -787,6 +926,18 @@ pub(super) fn sample(world: &mut World, can_act: bool) -> Input {
             ..Default::default()
         };
     }
+    if let Some(at) = input.walk
+        && let Some(actor) = actor
+        && !input.changes_party()
+    {
+        // Show the lead's ring on the release frame, before the network round trip.
+        controls.markers.clear();
+        controls.markers.push((actor.id, Vec3::from_array(at).core()));
+        controls.previewed = Some(Instant::now());
+        if controls.test.as_ref().is_some_and(|t| t.join) {
+            eprintln!("NATIVE join preview markers={:?}", controls.markers);
+        }
+    }
     input
 }
 
@@ -817,6 +968,7 @@ mod tests {
         app.add_message::<KeyboardInput>();
         install(&mut app);
         let w = app.world_mut();
+        activate(w, false);
         w.resource_mut::<GuestControls>().test = None;
         w.spawn((
             Window {
@@ -847,6 +999,40 @@ mod tests {
         assert!(w.resource::<Messages<KeyMessage>>().is_empty());
         assert!(w.resource::<Messages<KeyboardInput>>().is_empty());
         assert!(w.resource::<ButtonInput<KeyCode>>().get_pressed().next().is_none());
+    }
+
+    #[test]
+    fn window_close_and_quit_shortcut_work_before_gameplay_starts() {
+        for close in [true, false] {
+            let mut app = App::new();
+            crate::input::bindings::test_bindings(&mut app);
+            app.add_message::<KeyboardInput>().init_resource::<ControllerConfig>();
+            install(&mut app);
+            let w = app.world_mut();
+            activate(w, true);
+            assert_eq!(
+                w.resource::<ControllerConfig>().preference,
+                ControllerPreference::Disabled
+            );
+            let window = w.spawn((Window::default(), bevy::window::PrimaryWindow)).id();
+            if close {
+                w.write_message(WindowEvent::WindowCloseRequested(bevy::window::WindowCloseRequested {
+                    window,
+                }));
+            } else {
+                for code in [KeyCode::AltLeft, KeyCode::F4] {
+                    w.write_message(WindowEvent::KeyboardInput(key(code)));
+                }
+            }
+            app.update();
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+            deactivate(app.world_mut());
+            assert!(!app.world().contains_resource::<GuestControls>());
+            assert_eq!(
+                app.world().resource::<ControllerConfig>().preference,
+                ControllerPreference::Auto
+            );
+        }
     }
 
     #[test]
@@ -987,7 +1173,58 @@ mod tests {
         let command = sample(w.ecs_mut(), true);
         assert_eq!(command.walk, Some(at.to_array()));
         assert_eq!(command.direction(), [0., 0.]);
+        assert_eq!(move_markers(w.ecs()).unwrap(), &[(id, at.core())]);
+        assert_eq!(
+            paragon_core::game::move_marker::get_move_to_location_target(&w, id),
+            None
+        );
         assert!(sample(w.ecs_mut(), true).walk.is_none());
+    }
+
+    #[test]
+    fn guest_markers_follow_the_hosts_orders_and_clear_when_they_end() {
+        use paragon_core::game::commands::{CommandData, FLAG_PLAYER, MOVE_TO_LOCATION};
+        let (mut host, id) = party();
+        let (mut guest, local) = party();
+        let clicked = Position::new(1., 5., 0.);
+        let mut order = CommandData {
+            kind: MOVE_TO_LOCATION,
+            vectors: vec![clicked],
+            ..default()
+        };
+        order.set_flag(FLAG_PLAYER, true);
+        host.orders_mut(id).unwrap().commands.push_back(order);
+        let mut frame = super::super::replica::capture(host.ecs(), Some(id), false).unwrap();
+        frame.destinations = destinations(host.ecs(), &[id]);
+        assert_eq!(frame.destinations, [(id, clicked.to_array())]);
+        assert_eq!(host.party_state().selection.ids(), &[host.hero()]);
+        // A guest save may use a different local ID for the same companion.
+        let other_id = id + 123;
+        frame.units.iter_mut().find(|u| u.id == id).unwrap().id = other_id;
+        frame.actor = Some(other_id);
+        frame.destinations[0].0 = other_id;
+        assert_eq!(
+            super::super::replica::apply_frame(guest.ecs_mut(), &std::sync::Arc::new(frame.clone())),
+            Ok(Some(local))
+        );
+        sync_destinations(guest.ecs_mut(), &frame);
+        assert_eq!(move_markers(guest.ecs()).unwrap(), &[(local, clicked)]);
+        frame.destinations.clear();
+        sync_destinations(guest.ecs_mut(), &frame);
+        assert!(move_markers(guest.ecs()).unwrap().is_empty());
+        // An older frame cannot erase the immediate preview. A rejected click must eventually clear.
+        guest.ecs_mut().insert_resource(UnderCursor::Ground {
+            at: clicked.glam(),
+            walkable: true,
+            can_move: true,
+        });
+        guest.ecs_mut().resource_mut::<GuestControls>().click = true;
+        assert!(sample(guest.ecs_mut(), true).walk.is_some());
+        sync_destinations(guest.ecs_mut(), &frame);
+        assert_eq!(move_markers(guest.ecs()).unwrap(), &[(local, clicked)]);
+        guest.ecs_mut().resource_mut::<GuestControls>().previewed = Some(Instant::now() - Duration::from_secs(2));
+        sync_destinations(guest.ecs_mut(), &frame);
+        assert!(move_markers(guest.ecs()).unwrap().is_empty());
     }
 
     fn party() -> (Rules, u32) {

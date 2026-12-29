@@ -47,7 +47,16 @@ pub(crate) fn update_move_markers(
     let world = access.p0();
     let objects = world.resource::<Objects>();
     targets.clear();
-    targets.extend(destinations(rules(world)).filter_map(|(id, at)| Some((id, objects.entity(id)?, at))));
+    let target = |(id, at)| Some((id, objects.entity(id)?, at));
+    #[cfg(feature = "coop")]
+    let guest = crate::coop::controls::move_markers(world);
+    #[cfg(not(feature = "coop"))]
+    let guest: Option<&[(u32, Position)]> = None;
+    if let Some(markers) = guest {
+        targets.extend(markers.iter().copied().filter_map(target));
+    } else {
+        targets.extend(destinations(rules(world)).filter_map(target));
+    }
     targets.sort_unstable_by_key(|t| t.0);
     targets.dedup_by_key(|t| t.0);
 

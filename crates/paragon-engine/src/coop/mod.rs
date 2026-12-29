@@ -1,6 +1,8 @@
-//! Two running copies of Paragon. Player 1 owns the simulation and campaign. Player 2
-//! renders a local world and submits only the controls of an eligible party member.
+//! Player 1 owns the campaign. Each guest renders a local replica and submits
+//! orders for a disjoint group of existing party members.
 pub(crate) mod controls;
+#[cfg(feature = "gui")]
+pub(crate) mod dialogue;
 #[cfg(feature = "gui")]
 pub(crate) mod gear;
 #[cfg(feature = "gui")]
@@ -25,6 +27,7 @@ use crate::{
 use bevy::{prelude::*, window::PrimaryWindow};
 use paragon_coop::{Client, GuestUpdate, Host, Input, Invite, SAVE_NAME, Snapshot};
 use paragon_core::gui::GameMode;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,8 +56,7 @@ fn scratch(settings: &Settings) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn receive_save(settings: &Settings, data: &[u8], slot: u32) -> Result<(String, PathBuf), String> {
-    let root = scratch(settings)?;
+fn receive_save(root: &std::path::Path, data: &[u8], slot: u32) -> Result<(String, PathBuf), String> {
     let dir = root.join("Characters/Companion/Saves").join(format!("Slot_{slot}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Only destinations chosen by this instance. Never replace a file or load a co-save from the peer.
@@ -63,7 +65,7 @@ fn receive_save(settings: &Settings, data: &[u8], slot: u32) -> Result<(String, 
     file.write_all(data)
         .and_then(|_| file.flush())
         .map_err(|e| e.to_string())?;
-    Ok((format!("Companion/Slot_{slot}"), path))
+    Ok((format!("own:Companion/Slot_{slot}"), path))
 }
 
 /// Called before the engine builds its resource index or opens PARAGON_LOAD.
@@ -87,7 +89,7 @@ pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
             ))
         }
         (None, Some(code)) if slot == SAVE_NAME => {
-            scratch(settings)?;
+            let profile = scratch(settings)?;
             let invite = Invite::parse(&code).map_err(|e| e.to_string())?;
             let ip = std::env::var("PARAGON_COOP_INTERFACE")
                 .ok()
@@ -95,7 +97,7 @@ pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
                 .ok_or("Missing co-op interface")?;
             let (client, epoch, save) =
                 Client::connect(&invite, ip).map_err(|e| format!("Could not join Player 1: {e}"))?;
-            receive_save(settings, &save, 1)?;
+            receive_save(&profile, &save, 1)?;
             Ok(Mode::Guest(client, epoch))
         }
         _ => Err("Use a single native co-op role".into()),
@@ -103,35 +105,43 @@ pub(crate) fn preload(settings: &Settings) -> Result<Mode, String> {
 }
 
 #[derive(Resource)]
-struct Hosting {
+pub(crate) struct Hosting {
     host: Host,
+    #[cfg(feature = "gui")]
+    dialogue: dialogue::HostDialogue,
     room: Option<paragon_coop::launch::lobby::Room>,
-    preferred: [Option<u32>; 4],
-    connection: Option<u64>,
+    players: BTreeMap<u64, Player>,
     last: Option<Instant>,
     area: Option<u32>,
+    roster: Option<Vec<u32>>,
     generation: Option<u32>,
     initial: bool,
     held: bool,
     refresh_after: Option<Instant>,
-    equipment: Option<(u32, paragon_coop::EquipmentResult)>,
     trace: Trace,
+}
+
+#[derive(Default)]
+struct Player {
+    preferred: [Option<u32>; 4],
+    equipment: Option<(u32, paragon_coop::EquipmentResult)>,
 }
 
 impl Hosting {
     fn new(host: Host) -> Self {
         Self {
             host,
+            #[cfg(feature = "gui")]
+            dialogue: default(),
             room: None,
-            preferred: [None; 4],
-            connection: None,
+            players: default(),
             last: None,
             area: None,
+            roster: None,
             generation: None,
             initial: true,
             held: false,
             refresh_after: None,
-            equipment: None,
             trace: Trace::new(),
         }
     }
@@ -146,7 +156,19 @@ struct Joining {
     trace: Trace,
 }
 
-/// The guest uses a disposable profile. Show the end of the session before closing it.
+impl Joining {
+    fn new(client: Client, epoch: u32) -> Self {
+        Self {
+            client,
+            epoch,
+            orbit: None,
+            pending: None,
+            trace: Trace::new(),
+        }
+    }
+}
+
+/// A lobby guest returns to the same title. A standalone guest has no title to return to.
 #[derive(Resource)]
 struct Leaving(Instant);
 
@@ -156,6 +178,11 @@ fn finish_guest(world: &mut World) {
         .is_some_and(|s| s.0.elapsed() >= Duration::from_secs(4))
     {
         world.remove_resource::<Leaving>();
+        #[cfg(feature = "gui")]
+        if title::guest::root(world).is_some() {
+            rules::rules_mut(world).return_to_start_menu(false);
+            return;
+        }
         world.write_message(AppExit::Success);
     }
 }
@@ -163,25 +190,17 @@ fn finish_guest(world: &mut World) {
 pub(crate) fn install(app: &mut App, mode: Mode) {
     #[cfg(feature = "gui")]
     menu_test::install(app, &mode);
+    controls::install(app);
+    app.add_systems(Update, (guest_frame, finish_guest).chain().before(InputDispatchSet));
+    app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
     match mode {
-        Mode::Solo => {
-            #[cfg(feature = "gui")]
-            app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
-        }
+        Mode::Solo => {}
         Mode::Host(host) => {
             app.insert_resource(Hosting::new(host));
-            app.add_systems(Update, host_frame.after(InputDispatchSet).before(WorldPassSet));
         }
         Mode::Guest(client, epoch) => {
-            controls::install(app);
-            app.insert_resource(Joining {
-                client,
-                orbit: None,
-                epoch,
-                pending: None,
-                trace: Trace::new(),
-            });
-            app.add_systems(Update, (guest_frame, finish_guest).chain().before(InputDispatchSet));
+            controls::activate(app.world_mut(), false);
+            app.insert_resource(Joining::new(client, epoch));
         }
     }
 }
@@ -241,6 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn publication_keeps_cadence_across_frame_boundaries_and_skips_missed_ticks() {
+        let start = Instant::now();
+        let mut last = None;
+        let sent = (0..100)
+            .filter(|i| publication_due(&mut last, start + Duration::from_millis(i * 10)))
+            .count();
+        assert_eq!(sent, 31);
+        let resumed = start + Duration::from_secs(5);
+        assert!(publication_due(&mut last, resumed));
+        assert!(!publication_due(&mut last, resumed + Duration::from_millis(1)));
+    }
+
+    #[test]
     fn closing_the_guest_gives_one_success_exit_after_the_notice() {
         let mut app = App::new();
         app.insert_resource(Leaving(Instant::now()));
@@ -265,13 +297,34 @@ fn checkpoint(world: &World) -> Result<Vec<u8>, String> {
 }
 
 fn end_host(world: &mut World, session: &Hosting, message: &str) {
+    #[cfg(feature = "gui")]
+    world.remove_resource::<paragon_core::game::carry_out::GuestConversation>();
     status::show(world, "");
     if session.held && rules::has_rules(world) {
         rules::rules_mut(world).set_paused(false, false);
     }
-    party::drive(world, None);
+    party::release_all(world);
     caption(world, "Solo", message);
     eprintln!("Co-op ended. {message}");
+}
+
+// Keep the remainder when a frame lands slightly after the network deadline.
+// After a stall send one current snapshot, never a burst of old frames.
+fn publication_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(previous) = *last {
+        let elapsed = now.saturating_duration_since(previous);
+        if elapsed < UPDATE_STEP {
+            return false;
+        }
+        *last = Some(if elapsed < UPDATE_STEP * 2 {
+            previous + UPDATE_STEP
+        } else {
+            now
+        });
+    } else {
+        *last = Some(now);
+    }
+    true
 }
 
 fn host_frame(world: &mut World) {
@@ -315,19 +368,32 @@ fn host_frame(world: &mut World) {
             end_host(world, &session, "Save changed. Start a fresh session.");
             return;
         }
+        // The guest can only map characters already present in its checkpoint.
+        // Reorderings of the same party do not need a reload.
+        let mut roster = rules::rules(world).party_state().membership.active().to_vec();
+        roster.sort_unstable();
+        let roster_changed = session.roster.as_ref().is_some_and(|old| *old != roster);
         if let Some(area) = world.get_resource::<ShownArea>().and_then(|a| a.0)
             && (session.area.replace(area).is_some_and(|last| last != area)
-                || (refresh && session.connection.is_some() && !session.initial))
+                || roster_changed
+                || (refresh && !session.players.is_empty() && !session.initial))
         {
-            party::drive(world, None);
+            party::release_all(world);
             match checkpoint(world).and_then(|data| session.host.checkpoint(data).map_err(|e| e.to_string())) {
                 Ok(()) => {
                     if session.trace.enabled {
                         eprintln!("NATIVE checkpoint published");
                     }
+                    #[cfg(feature = "gui")]
+                    {
+                        session.dialogue = default();
+                        world.remove_resource::<paragon_core::game::carry_out::GuestConversation>();
+                    }
                     session.initial = true;
                     session.refresh_after = None;
-                    session.equipment = None;
+                    for player in session.players.values_mut() {
+                        player.equipment = None;
+                    }
                     session.last = None;
                 }
                 Err(e) => {
@@ -337,19 +403,32 @@ fn host_frame(world: &mut World) {
                 }
             }
         }
+        if world.get_resource::<ShownArea>().is_some_and(|a| a.0.is_some()) {
+            session.roster = Some(roster);
+        }
     }
-    let packet = session.host.input();
-    let current = packet.map(|(id, _)| id);
-    if session.connection != current {
-        session.refresh_after = None;
-        session.equipment = None;
-        party::drive(world, None);
-        session.connection = current;
+    let inputs = session.host.inputs();
+    // Release every departing player's claims before allocating any new ones.
+    // Preserve preferences across checkpoint barriers, never across connections.
+    session.players.retain(|&id, _| {
+        if !inputs.iter().any(|&(peer, _)| peer == id) {
+            party::drive_for(world, id, None);
+        }
+        session.host.player_number(id).is_some()
+    });
+    let count = session.players.len();
+    for &(peer, _) in &inputs {
+        session.players.entry(peer).or_default();
+    }
+    if session.players.len() != count {
         session.last = None;
     }
-    // Hold the initial scene until both games have loaded. Respect a pre-existing user pause.
+    #[cfg(feature = "gui")]
+    session.dialogue.update(world, &inputs, &session.host);
+    // A late join or a slow guest never stalls an already active group.
+    // Preserve user pause independently from the initial load barrier.
     if session.initial && in_play(world) {
-        if current.is_some() {
+        if !inputs.is_empty() {
             if session.held {
                 rules::rules_mut(world).set_paused(false, false);
                 session.held = false;
@@ -366,142 +445,199 @@ fn host_frame(world: &mut World) {
                     keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) && keys.just_pressed(key)
                 })
         };
-        room.update(session.host.connected(), chord(KeyCode::KeyY), chord(KeyCode::KeyN))
+        let full = session.host.full();
+        let accept = chord(KeyCode::KeyY);
+        let mut decline = chord(KeyCode::KeyN);
+        // A newly recruited party member might not exist in the original save.
+        // Refresh before the helper can release a late joiner's credential.
+        if accept
+            && !decline
+            && !full
+            && !session.initial
+            && room.awaiting_approval()
+            && let Err(e) =
+                checkpoint(world).and_then(|save| session.host.refresh_join_save(save).map_err(|e| e.to_string()))
+        {
+            eprintln!("Cannot prepare a late join: {e}");
+            decline = true;
+        }
+        room.update(full, accept, decline)
     });
-    let Some((_, input)) = packet else {
-        let text = if session.host.connected() {
-            "Player 2 is loading"
-        } else if let Some(text) = lobby.as_deref() {
-            text
-        } else if session.initial {
-            "Waiting for Player 2"
-        } else {
-            "Player 2 disconnected"
-        };
+    let prompt = lobby
+        .as_deref()
+        .filter(|s| s.starts_with("Join ") || s.starts_with("Joining"));
+    if inputs.is_empty() {
+        let text = prompt.unwrap_or_else(|| {
+            if session.host.connected() {
+                "Waiting for guests to load"
+            } else if let Some(text) = lobby.as_deref() {
+                text
+            } else if session.initial {
+                "Waiting for a guest"
+            } else {
+                "Guests disconnected"
+            }
+        });
         caption(world, "Player 1", &format!("{text}  |  Ctrl+Shift+F12 for solo"));
         status::show(world, text);
         world.insert_resource(session);
         return;
-    };
-    let guest = party::drive(
-        world,
-        Some(party::GuestInput {
-            preferred: session.preferred,
-            direction: Vec2::from_array(input.direction()),
-            cycle: input.next,
-            companion: input.companion,
-            cycle_enemy: input.cycle_enemy,
-            action: input,
-        }),
-    );
-    if guest.actor.is_some() {
-        session.preferred = std::array::from_fn(|i| guest.selection.get(i).copied());
     }
-    // Let both writes from a drag arrive before refreshing the guest's save.
-    // Never carry an item or level request across a change of actor or epoch.
-    #[cfg(feature = "gui")]
-    if let Some(action) = input.gear {
-        let result = if let Some(actor) = guest.actor
-            && (!guest.paused || guest.tactical_pause)
-            && input.caster == Some(actor)
-            && !input.changes_party()
-        {
-            gear::apply(world, actor, action)
-        } else {
-            Default::default()
-        };
-        if input.seq != 0
-            && matches!(
-                action,
-                paragon_coop::GearAction::Equip { .. } | paragon_coop::GearAction::Unequip { .. }
-            )
-        {
-            session.equipment = Some((
-                input.seq,
-                paragon_coop::EquipmentResult {
-                    done: result.done,
-                    sound_row: result.sound_row.and_then(|row| row.try_into().ok()),
-                    flash_full: result.flash_full,
-                },
-            ));
-        }
-        let changed = result.done;
-        if session.trace.enabled {
-            eprintln!("NATIVE gear action {action:?} accepted={changed} result={result:?}");
-        }
-        if changed
-            || matches!(
-                action,
-                paragon_coop::GearAction::LevelUp { .. } | paragon_coop::GearAction::AutoLevelUp
-            )
-        {
-            session.refresh_after = Some(Instant::now() + Duration::from_millis(450));
-        }
-    }
-    if session.last.is_none_or(|t| t.elapsed() >= UPDATE_STEP) {
-        session.last = Some(Instant::now());
-        // A transition can open straight into a cutscene. Keep the guest on its previous
-        // scene until generation and area have been checked in exploration or combat.
-        let mut state = if in_play(world) {
-            replica::capture(world, guest.actor, guest.paused).unwrap_or_default()
-        } else {
-            Snapshot::default()
-        };
-        if state.actor.is_some() && state.actor == guest.actor {
-            state.selection = guest
-                .selection
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    state
-                        .units
-                        .iter()
-                        .any(|u| u.id == id && u.party && !u.dead && u.hp >= 1.0)
-                })
-                .collect();
-        }
-        state.tactical_pause = state.actor.is_some() && guest.tactical_pause;
-        state.equipment = session.equipment;
-        if state.accepts_input() {
-            state.aim = guest.aim;
-        }
-        state.message = status::message(world, &guest);
-        let label = if guest.actor.is_some() {
-            format!("Player 2  ·  {}   {:.0}/{:.0} HP", guest.name, guest.hp, guest.max_hp)
-        } else if !in_play(world) || rules::rules(world).paused() {
-            "Player 2 connected".to_owned()
-        } else {
-            state.message.clone()
-        };
-        caption(world, "Player 1", &label);
-        status::show(
+    // Apply every player's inputs before capturing any player's view of this tick.
+    // A simultaneous conflict has a stable connection-order tie break on the host.
+    let mut views = Vec::with_capacity(inputs.len());
+    for (peer, input) in inputs {
+        let player = session.players.get_mut(&peer).unwrap();
+        let guest = party::drive_for(
             world,
-            if guest.actor.is_none() && in_play(world) && !rules::rules(world).paused() {
-                "Select only your hero"
-            } else {
-                ""
-            },
+            peer,
+            Some(party::GuestInput {
+                preferred: player.preferred,
+                direction: Vec2::from_array(input.direction()),
+                cycle: input.next,
+                companion: input.companion,
+                cycle_enemy: input.cycle_enemy,
+                action: input,
+            }),
         );
-        if let Err(e) = session.host.publish(&state) {
-            eprintln!("Cannot sync party: {e}");
-            end_host(world, &session, "Invalid party state");
-            return;
+        if guest.actor.is_some() {
+            player.preferred = std::array::from_fn(|i| guest.selection.get(i).copied());
         }
-        session
-            .trace
-            .record(world, "host", &state, guest.actor, Some(guest.position), input);
+        // Let both writes from a drag arrive before refreshing the guest's save.
+        // Never carry an item or level request across a change of actor or epoch.
+        #[cfg(feature = "gui")]
+        if let Some(action) = input.gear {
+            let result = if let Some(actor) = guest.actor
+                && (!guest.paused || guest.tactical_pause)
+                && input.caster == Some(actor)
+                && !input.changes_party()
+            {
+                gear::apply(world, actor, action)
+            } else {
+                Default::default()
+            };
+            if input.seq != 0
+                && matches!(
+                    action,
+                    paragon_coop::GearAction::Equip { .. } | paragon_coop::GearAction::Unequip { .. }
+                )
+            {
+                player.equipment = Some((
+                    input.seq,
+                    paragon_coop::EquipmentResult {
+                        done: result.done,
+                        sound_row: result.sound_row.and_then(|row| row.try_into().ok()),
+                        flash_full: result.flash_full,
+                    },
+                ));
+            }
+            let changed = result.done;
+            if session.trace.enabled {
+                eprintln!("NATIVE gear action {action:?} accepted={changed} result={result:?}");
+            }
+            if changed
+                || matches!(
+                    action,
+                    paragon_coop::GearAction::LevelUp { .. } | paragon_coop::GearAction::AutoLevelUp
+                )
+            {
+                session.refresh_after = Some(Instant::now() + Duration::from_millis(450));
+            }
+        }
+        views.push((peer, guest, input));
+    }
+    if publication_due(&mut session.last, Instant::now()) {
+        let mut labels = Vec::new();
+        let mut unassigned = false;
+        for (peer, mut guest, input) in views {
+            let Some(number) = session.host.player_number(peer) else {
+                continue;
+            };
+            // A transition can open straight into a cutscene. Keep the guest on its previous
+            // scene until generation and area have been checked in exploration or combat.
+            let mut state = if in_play(world) {
+                party::refresh_pause(world, &mut guest);
+                replica::capture(world, guest.actor, guest.paused).unwrap_or_default()
+            } else {
+                Snapshot::default()
+            };
+            if state.actor.is_some() && state.actor == guest.actor {
+                state.selection = guest
+                    .selection
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        state
+                            .units
+                            .iter()
+                            .any(|u| u.id == id && u.party && !u.dead && u.hp >= 1.0)
+                    })
+                    .collect();
+            }
+            if state.actor.is_some() {
+                state.destinations = controls::destinations(world, state.selected());
+            }
+            state.tactical_pause = state.actor.is_some() && guest.tactical_pause;
+            state.equipment = session.players[&peer].equipment;
+            if state.accepts_input() {
+                state.aim = guest.aim;
+            }
+            state.message = status::message(world, &guest);
+            #[cfg(feature = "gui")]
+            session.dialogue.publish(&mut state, peer);
+            // Match on stable IDs after choosing this player's nearest objects.
+            // Distance sorting alone would reshuffle unchanged records each frame.
+            state.units.sort_unstable_by_key(|u| u.id);
+            state.props.sort_unstable_by_key(|p| p.id);
+            labels.push(if guest.actor.is_some() {
+                format!("P{number}  {}  {:.0}/{:.0} HP", guest.name, guest.hp, guest.max_hp)
+            } else {
+                unassigned = true;
+                format!("P{number} connected")
+            });
+            session
+                .trace
+                .record(world, "host", &state, guest.actor, Some(guest.position), input);
+            if let Err(e) = session.host.publish_to(peer, state) {
+                eprintln!("Cannot sync party: {e}");
+                end_host(world, &session, "Invalid party state");
+                return;
+            }
+        }
+        if let Some(lobby) = &lobby
+            && !session.host.full()
+        {
+            labels.push(lobby.clone());
+        }
+        caption(world, "Player 1", &labels.join("  |  "));
+        let hint = if unassigned && in_play(world) && !rules::rules(world).paused() {
+            "Free a companion for each guest"
+        } else {
+            ""
+        };
+        status::show(world, prompt.unwrap_or(hint));
     }
     world.insert_resource(session);
 }
 
-fn load_next(world: &mut World, data: &[u8], epoch: u32) -> Result<(), String> {
-    let (name, path) = receive_save(world.resource::<Settings>(), data, epoch)?;
-    let loaded = savegame::open_in(world, &name)?;
+fn open_checkpoint(root: &std::path::Path, data: &[u8], epoch: u32) -> Result<savegame::LoadedGame, String> {
+    let (name, path) = receive_save(root, data, epoch)?;
+    let loaded = savegame::open_with_saves_dir(&name, Some(root))?;
     // The parser owns the bytes. Do not retain a growing collection of area saves.
     std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::remove_dir(dir);
     }
+    Ok(loaded)
+}
+
+fn load_next(world: &mut World, data: &[u8], epoch: u32) -> Result<(), String> {
+    #[cfg(feature = "gui")]
+    let lobby = title::guest::root(world).map(std::path::Path::to_owned);
+    #[cfg(not(feature = "gui"))]
+    let lobby: Option<PathBuf> = None;
+    let root = lobby.map_or_else(|| scratch(world.resource::<Settings>()), Ok)?;
+    let loaded = open_checkpoint(&root, data, epoch)?;
     replica::reset(world);
     savegame::loading::load_opened(world, loaded)?;
     Ok(())
@@ -558,20 +694,41 @@ fn pending_edit(world: &mut World, state: &Snapshot) -> Option<Input> {
     gear::request(world, actor, state)
 }
 
+fn end_guest(world: &mut World, error: Option<&str>) {
+    if error.is_some() {
+        #[cfg(feature = "gui")]
+        let standalone = title::guest::root(world).is_none();
+        #[cfg(not(feature = "gui"))]
+        let standalone = true;
+        if standalone {
+            world.write_message(AppExit::error());
+            return;
+        }
+    }
+    controls::sync_aim(world, None, None);
+    #[cfg(feature = "gui")]
+    {
+        world.remove_resource::<dialogue::GuestDialogue>();
+        menus::close(world);
+    }
+    replica::suspend(world);
+    let message = error.unwrap_or("Session ended");
+    status::show(world, message);
+    caption(world, "Guest", message);
+    world.insert_resource(Leaving(Instant::now()));
+}
+
 fn guest_frame(world: &mut World) {
+    #[cfg(feature = "gui")]
+    title::guest::update(world);
     let Some(mut guest) = world.remove_resource::<Joining>() else {
         return;
     };
     let update = guest.client.poll();
+    #[cfg(feature = "gui")]
+    let reply = dialogue::receive(world, &update);
     if matches!(update, GuestUpdate::Offline) {
-        controls::sync_aim(world, None, None);
-        eprintln!("Player 2 disconnected. Start the join launcher again to reconnect.");
-        #[cfg(feature = "gui")]
-        menus::close(world);
-        replica::suspend(world);
-        status::show(world, "Session ended");
-        caption(world, "Player 2", "Session ended  |  Closing game");
-        world.insert_resource(Leaving(Instant::now()));
+        end_guest(world, None);
         return;
     }
     let mut input = None;
@@ -601,16 +758,17 @@ fn guest_frame(world: &mut World) {
             status::show(world, feedback.unwrap_or(""));
         }
         GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
-            let actor = match replica::apply(world, &state) {
+            let actor = match replica::apply_frame(world, &state) {
                 Ok(actor) => actor,
                 Err(message) => {
                     // A client with a mismatched save cannot acknowledge this scene or keep the seat.
                     eprintln!("Cannot join this session. {message}");
                     guest.client.submit(guest.epoch, None);
-                    world.write_message(AppExit::error());
+                    end_guest(world, Some(message));
                     return;
                 }
             };
+            controls::sync_destinations(world, &state);
             let playable = actor.is_some() && state.accepts_input();
             if actor.is_some()
                 && let Some((yaw, pitch, zoom)) = guest.orbit.take()
@@ -625,6 +783,7 @@ fn guest_frame(world: &mut World) {
             let keys = prepare_action(world, keys, &state);
             #[cfg(feature = "gui")]
             let keys = pending_edit(world, &state).unwrap_or(keys);
+            replica::predict_movement(world, actor.filter(|_| playable), &state, keys);
             sampled = true;
             // A neutral packet is also the acknowledgement that this save finished loading.
             input = Some(if playable { keys } else { Input::default() });
@@ -664,7 +823,7 @@ fn guest_frame(world: &mut World) {
     {
         if let Err(e) = load_next(world, &save, epoch) {
             eprintln!("Unable to load new area: {e}");
-            world.write_message(AppExit::error());
+            end_guest(world, Some("Could not load the host’s area"));
             return;
         }
         guest.epoch = epoch;
@@ -673,8 +832,12 @@ fn guest_frame(world: &mut World) {
         }
         input = None;
     }
+    #[cfg(feature = "gui")]
+    if let Some(reply) = reply {
+        input = Some(reply);
+    }
     guest.client.submit(guest.epoch, input);
-    caption(world, "Player 2", &label);
+    caption(world, &format!("Player {}", guest.client.player_number()), &label);
     world.insert_resource(guest);
 }
 
