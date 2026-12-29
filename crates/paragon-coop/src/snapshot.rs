@@ -220,6 +220,11 @@ pub struct Unit {
     /// The host is playing a start, stop or standing turn from its movement tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transition: bool,
+    /// Native locomotion graph, independent of the local asset's node IDs.
+    /// Anchor slot and combat bit, four group weights, then eleven leaf weights.
+    /// A leaf of 255 is inactive. Other leaf weights are in 0..=254.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_mix: Option<[u8; 16]>,
     /// A local animation table row, never a gameplay command.
     pub action: i32,
     pub plays: u32,
@@ -240,6 +245,14 @@ impl Unit {
             && self.stamina.abs() <= 10_000_000.0
             && (0..=65535).contains(&self.action)
             && (!self.transition || (!self.dead && self.action > 1))
+            && self.motion_mix.is_none_or(|mix| {
+                self.moving
+                    && !self.transition
+                    && !self.dead
+                    && matches!(self.action, 56 | 70)
+                    && mix[0] <= 21
+                    && mix[5 + usize::from(mix[0] >> 1)] != 255
+            })
             && self.speed.abs() <= 32.0
             && (!self.hero || self.party)
     }

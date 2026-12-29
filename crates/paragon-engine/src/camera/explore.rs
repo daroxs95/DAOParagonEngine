@@ -187,8 +187,8 @@ pub(super) fn update_camera(
     cameras: Query<(&Camera, &GlobalTransform), With<crate::render::render_path::PathCamera>>,
     (table, party_data): (Res<Objects>, Res<PartyData>),
     (objects, places, models, creatures): (Query<&Object>, Query<&Place>, Query<&ModelState>, Query<&CreatureData>),
-    (controller, interface): (
-        Res<paragon_core::game_modes::game_mode_controller::GameModeController>,
+    (mode, interface): (
+        Res<State<paragon_core::gui::GameMode>>,
         Res<paragon_core::gui::Interface>,
     ),
     (mut game, settings): (ResMut<GameCamera>, Option<Res<crate::settings::Settings>>),
@@ -227,7 +227,8 @@ pub(super) fn update_camera(
     if let Some(zoom) = script_zoom {
         game.controller.set_script_zoom(zoom);
     }
-    let explore = controller.mode().is_explore_or_combat();
+    let mode = *mode.get();
+    let explore = mode.is_explore_or_combat();
     // Direct free-camera takeover by a mod (e.g., Photo Cam): bypass explore controller, apply pose & FOV directly,
     // hold/release OS cursor as requested, and restore exact prior rig pose + FOV on release.
     let free_pose = followed.mod_camera.as_deref().and_then(|d| match d.target() {
@@ -299,7 +300,9 @@ pub(super) fn update_camera(
         find: &find,
     };
     let game = &mut *game;
-    if explore || !waiting.is_empty() {
+    // Even outside Explore, settling an Entered target would reinstall Orbit and LookAt. Defer those
+    // messages until the scene gives the camera back, including targets queued before its first shot.
+    if explore || (!waiting.is_empty() && mode.updates_camera_rig() && !mode.is_dialog_or_cutscene()) {
         let controlled = paragon_core::game::party::selection::controlled(&party_data);
         let install = followed.install.as_deref();
         let data = InstallData::of(install.map(|i| &*i.0));
@@ -540,7 +543,7 @@ pub(super) fn update_camera(
             return;
         }
     }
-    if controller.mode().updates_camera_rig() {
+    if mode.updates_camera_rig() {
         // Every mode whose `Update` calls `GameMode::Update` -> `UpdateCamera` (0x006942C0) steps the rig alone while
         // the explore controller stands as it was. `GameModeGUI::Update` (0x00717FA0) does not update the camera at
         // all (leaving the view frozen even when `pull_in` is non-zero after `ClearBehaviours`), and
@@ -809,6 +812,87 @@ mod tests {
         let rig = &app.world().resource::<GameCamera>().rig;
         assert_eq!(rig.collision_mode(), CollisionMode::Off);
         assert_eq!(rig.pull_in(), 0.0);
+    }
+
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    #[test]
+    fn guest_shots_keep_their_aim_through_retargeting_and_a_menu_round_trip() {
+        use super::super::rig::{CameraDriver, apply_pose};
+        use crate::coop::scene::Playback;
+
+        let mut app = paused_app();
+        crate::input::contexts::add_mode_hooks(&mut app);
+        app.world_mut()
+            .spawn((crate::movement::follow::Controlled, Transform::from_xyz(0.0, 10.0, 0.0)));
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::IDENTITY,
+                Projection::Perspective(PerspectiveProjection::default()),
+                crate::render::render_path::PathCamera,
+            ))
+            .id();
+        let start = Instant::now();
+        frame_step_at(&mut app, start);
+        app.update();
+        let mut game = app.world_mut().resource_mut::<GameCamera>();
+        assert!(game.rig.has_look_at());
+        game.rig.set_collision_mode(CollisionMode::Close, false);
+
+        // The native presenters write in PostUpdate, after the explore controller has had its turn.
+        let shot = |driver: Res<CameraDriver>, mut game: ResMut<GameCamera>| match *driver {
+            CameraDriver::Line => game.show_looking(Vec3::ZERO.core(), Vec3::X.core(), 35.0),
+            CameraDriver::Cut => game.show(
+                Vec3::ZERO.core(),
+                paragon_core::camera::camera_rig::looking_along(Vec3::NEG_X.core()),
+                40.0,
+            ),
+            _ => {}
+        };
+        app.init_resource::<Playback>()
+            .add_systems(PostUpdate, (shot, apply_pose).chain());
+        crate::modes::sync_scene_mode(app.world_mut());
+        for (frame, (driver, mode, direction)) in [
+            (CameraDriver::Line, None, Vec3::X),
+            (CameraDriver::Cut, None, Vec3::NEG_X),
+            (CameraDriver::Cut, Some(GameMode::Gui), Vec3::NEG_X),
+            (CameraDriver::Line, Some(GameMode::Explore), Vec3::X),
+            (CameraDriver::Cut, None, Vec3::NEG_X),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(mode) = mode {
+                crate::modes::enter_for_test(app.world_mut(), mode);
+            }
+            if frame == 1 {
+                app.world_mut().write_message(CameraTarget::Entered);
+            }
+            assert_eq!(
+                *app.world().resource::<State<GameMode>>().get(),
+                mode.filter(|m| *m == GameMode::Gui).unwrap_or(GameMode::Dialog)
+            );
+            app.insert_resource(driver);
+            frame_step_at(&mut app, start + FRAME * (frame as u32 + 1));
+            app.update();
+            let at = app.world().get::<GlobalTransform>(camera).unwrap();
+            assert!(
+                at.forward().dot(direction) > 0.9999,
+                "guest shot {frame} aimed at the party"
+            );
+            let rig = &app.world().resource::<GameCamera>().rig;
+            assert!(!rig.has_orbit() && !rig.has_look_at());
+            assert_eq!(rig.collision_mode(), CollisionMode::Off);
+        }
+
+        app.world_mut().remove_resource::<Playback>();
+        crate::modes::sync_scene_mode(app.world_mut());
+        app.insert_resource(CameraDriver::Explore);
+        frame_step_at(&mut app, start + FRAME * 6);
+        app.update();
+        let game = app.world().resource::<GameCamera>();
+        assert!(game.rig.has_orbit() && game.rig.has_look_at());
+        assert!((game.rig.zoom() - (1.0 + game.controller.setting()) * 0.5).abs() < 1e-5);
     }
 
     /// Leaving a cutscene or a movie only asks the explore controller for a reset (`RequestCameraReset` 0x006949C0 sets

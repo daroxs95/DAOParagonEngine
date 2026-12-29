@@ -80,9 +80,11 @@ impl Plugin for WalkPlugin {
                         walk,
                     )
                         .chain()
+                        .run_if(crate::scripting::world_pass::owns_campaign)
                         .after(crate::creature::update_gate::UpdateGateSet)
                         .before(crate::creature::root_motion::RootMotionSet),
                     hear_anim_events
+                        .run_if(crate::scripting::world_pass::owns_campaign)
                         .after(crate::creature::clip_events::hand_out)
                         .in_set(crate::frame::ClipEventSet),
                 ),

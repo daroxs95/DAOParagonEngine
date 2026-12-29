@@ -6,7 +6,7 @@ This build is experimental. Back up the campaign and save progress in a separate
 
 ## Open or join a lobby
 
-Everyone needs a matching co-op build, a local installation and the DLC used by the save. This build uses protocol 8. Keep the game, both helpers and `paragon-lobby.json` in the same folder. Update all three executables together and restart on every machine. Disable custom overrides and Paragon mods.
+Everyone needs a matching co-op build, a local installation and the DLC used by the save. This build uses protocol 9. Games and helpers from earlier protocols cannot join. Keep the game, both helpers and `paragon-lobby.json` in the same folder. Update all three executables together and restart on every machine. Disable custom overrides and Paragon mods.
 
 - On Windows, run `$env:PARAGON_NO_MODS = '1'` in PowerShell, then start `.\paragon.exe` alongside `companion-host.exe` and `companion-join.exe`.
 - On macOS, run `PARAGON_NO_MODS=1 ./paragon` from the directory containing `companion-host` and `companion-join`. Use **⌘Q** to quit the guest window.
@@ -71,7 +71,7 @@ To use the second newest save, run `.\companion-host.exe --pair 2` in the folder
 
 ## What syncs
 
-The host runs AI, movement, combat and campaign scripts. Guests receive updates for party members, nearby creatures and world objects. The guest shows movement feedback locally while the host checks orders. Area changes and changes to active party membership send a new checkpoint. If scenery, doors or creatures differ, Player 1 can press **Ctrl+Shift+F11** during play to refresh all guests. Expect a loading screen.
+Everyone runs the same client update for animation, visibility, camera and interface. The host checks each player’s orders and resolves movement, combat, AI and campaign scripts once. Each game plays the resulting actions locally and uses updates about nearby characters and objects to correct its view. Area changes and changes to active party membership send a new checkpoint. If scenery, doors or creatures differ, Player 1 can press **Ctrl+Shift+F11** during play to refresh all guests. Expect a loading screen.
 
 The host sends hit reactions, damage indicators, floating text, weapon trails and supported spell effects to the other players. Each game renders them locally. Guests also receive quest, approval, item, money and level-up notices. Some lasting ground effects, objects spawned by scripts, prerecorded movies and scenes that start during area loading can still differ between players.
 

@@ -45,28 +45,27 @@ pub struct TalkGender(pub bool);
 /// switches or the local player's selection when a second player joins or leaves.
 #[cfg(feature = "coop")]
 #[derive(bevy_ecs::component::Component)]
-pub struct GuestControlled;
+pub struct GuestControlled(pub u64);
 
 #[cfg(feature = "coop")]
 impl GuestControlled {
+    /// Connection identity, never a reusable displayed player number. A new
+    /// local selection takes effect even before the next co-op update.
+    pub fn owner(world: &crate::world::World, actor: u32) -> Option<u64> {
+        let party = world.party_state();
+        if selection::controlled(party) == actor || party.selection.ids().contains(&actor) {
+            return None;
+        }
+        Some(world.ecs().get::<Self>(world.entity_of(actor)?)?.0)
+    }
+
     pub fn owns(world: &crate::world::World, actor: u32) -> bool {
-        world
-            .entity_of(actor)
-            .is_some_and(|entity| world.ecs().get::<Self>(entity).is_some())
-            && !world.party_state().selection.ids().contains(&actor)
+        Self::owner(world, actor).is_some()
     }
 
     /// Cancel a particular short movement order without discarding other commands or script actions.
     pub fn stop_walk(game: &mut crate::game::Game<'_>, actor: u32, order: u64) {
         game.world.for_script_remove_command(game.tables, actor, order);
-    }
-
-    /// The same single-actor order and combat target as clicking a hostile.
-    pub fn attack(game: &mut crate::game::Game<'_>, actor: u32, target: u32) {
-        crate::gui::explore_actions::attack_order(game, actor, target);
-        if let Some(creature) = game.world.creature_mut(actor) {
-            creature.combat.set_attack_target(Some(target));
-        }
     }
 }
 

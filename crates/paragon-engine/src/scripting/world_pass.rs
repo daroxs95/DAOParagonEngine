@@ -49,6 +49,12 @@ pub(crate) struct FrameSwitched;
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClientPass;
 
+/// Authority gate for client systems that also write irreversible gameplay
+/// state. All other client systems run on each machine in the normal order.
+pub(crate) fn owns_campaign(remote: Option<Res<paragon_core::frame::RemoteCampaign>>) -> bool {
+    remote.is_none()
+}
+
 /// The projectiles' flight, the client pass's last call ([`HostPart::Projectiles`]).
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClientProjectiles;
@@ -217,6 +223,11 @@ fn next(world: &mut World, run: &mut FrameRun, trace: &mut FrameTrace) -> Option
     let host = Host::new(world);
     trace.done.ran.clear();
     trace.done.log.clear();
+    if world.contains_resource::<paragon_core::frame::RemoteCampaign>() {
+        // Derived state such as quickbars needs installed rules, never a VM
+        // that could execute an ability or campaign callback on this machine.
+        return rules::with_tables(world, |game| run.next(game, &host, &mut trace.done));
+    }
     let part = rules::with_game(world, |f| run.next(&mut f.game, &host, &mut trace.done)).flatten();
     for line in trace.done.log.drain(..) {
         debug!("script: {line}");
@@ -231,7 +242,14 @@ fn next(world: &mut World, run: &mut FrameRun, trace: &mut FrameTrace) -> Option
 /// the drawing its id finds now (`objects::drawing_in`).
 fn host_part(world: &mut World, part: HostPart) {
     let turn = match part {
-        HostPart::Switched => return world.run_schedule(FrameSwitched),
+        HostPart::Switched => {
+            // The state publication above runs the shared presentation hooks.
+            // Party commands and conversation entry actions are campaign work.
+            if !world.contains_resource::<paragon_core::frame::RemoteCampaign>() {
+                world.run_schedule(FrameSwitched);
+            }
+            return;
+        }
         HostPart::Client => return world.run_schedule(ClientPass),
         HostPart::Projectiles => return world.run_schedule(ClientProjectiles),
         HostPart::Twitch(turn) | HostPart::Statue(turn) | HostPart::Step(turn) => turn,
@@ -257,6 +275,22 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
     if !world.contains_resource::<crate::world::level::Install>() || !rules::has_rules(world) {
         return;
     }
+    // Choose authority once, before the head. All peers then walk the same
+    // FrameRun and ClientPass. Checkpoint construction uses the loading pass.
+    #[cfg(feature = "coop")]
+    {
+        use paragon_core::frame::RemoteCampaign;
+        let remote = crate::coop::replica::follows_host(world);
+        if remote != world.contains_resource::<RemoteCampaign>() {
+            if remote {
+                world.insert_resource(RemoteCampaign);
+                // Discard any clip triggers raised during checkpoint loading.
+                world.insert_resource(paragon_core::animation::clip_events::ClipEvents::default());
+            } else {
+                world.remove_resource::<RemoteCampaign>();
+            }
+        }
+    }
     // While a multi-frame world load is running, never run client updates, projectiles, or event drains against a
     // half-torn-down or half-spawned area (#93). During `LoadPhase::NewSave`, when the loading mode is interruptible
     // (#463), still run the frame head so a queued request can switch out of `GameMode::Loading`.
@@ -270,32 +304,6 @@ pub(crate) fn world_frame(world: &mut World, mut trace: Local<FrameTrace>) {
                 crate::modes::publish_switch(world, switch);
             }
         }
-        return;
-    }
-    // The guest still needs the mode switch at the head of the frame to enter
-    // and leave its local book, Escape menu and session. Run only the head while the GUI
-    // owns the frame, never a second campaign simulation behind those screens.
-    #[cfg(all(feature = "coop", feature = "gui"))]
-    if world.contains_resource::<crate::coop::controls::GuestControls>() {
-        let modes = rules::rules(world).game_mode_controller();
-        use paragon_core::gui::GameMode;
-        if matches!(modes.mode(), GameMode::Gui | GameMode::CharGen)
-            || (modes.mode().is_explore_or_combat()
-                && modes
-                    .requests()
-                    .iter()
-                    .any(|request| matches!(request.mode, GameMode::Gui | GameMode::CharGen | GameMode::Pregame)))
-        {
-            let run = begin(world);
-            if let Some(switch) = run.switched() {
-                crate::modes::publish_switch(world, switch);
-            }
-            return;
-        }
-    }
-    // A native guest draws the last authoritative frame. Leave the regular loading path above intact.
-    #[cfg(feature = "coop")]
-    if crate::coop::replica::present(world) {
         return;
     }
     let mut run = begin(world);

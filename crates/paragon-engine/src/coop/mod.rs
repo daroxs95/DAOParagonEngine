@@ -720,6 +720,8 @@ fn pending_edit(world: &mut World, state: &Snapshot) -> Option<Input> {
 }
 
 fn end_guest(world: &mut World, error: Option<&str>) {
+    #[cfg(feature = "gui")]
+    scene::stop(world);
     if error.is_some() {
         #[cfg(feature = "gui")]
         let standalone = title::guest::root(world).is_none();
@@ -800,6 +802,8 @@ fn guest_frame(world: &mut World) {
             status::show(world, feedback.unwrap_or(""));
         }
         GuestUpdate::World(state) if guest.pending.is_none() && in_play(world) => {
+            #[cfg(feature = "gui")]
+            events::prepare_actions(world, &state, &cues);
             let actor = match replica::apply_frame(world, &state) {
                 Ok(actor) => actor,
                 Err(message) => {

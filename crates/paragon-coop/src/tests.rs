@@ -353,6 +353,9 @@ fn an_action_keeps_its_own_caster_and_target_exactly_once() {
         keys.accept(cast, now);
         keys.accept(pick, now);
         keys.accept(Input::default(), now);
+        let cast_first = keys.poll(now);
+        assert!(cast_first.valid() && cast_first.ability && cast_first.force_self && cast_first.pick.is_none());
+        assert_eq!((cast_first.caster, cast_first.slot), (cast.caster, cast.slot));
         let sent = keys.poll(now);
         assert!(sent.valid() && !sent.ability && !sent.force_self && sent.slot.is_none());
         assert_eq!((sent.caster, sent.pick), (pick.caster, pick.pick));
@@ -412,6 +415,8 @@ fn talent_requests_are_bounded_exclusive_and_consumed_once() {
     keys.accept(slot, now);
     keys.accept(talent, now);
     keys.accept(Input::default(), now);
+    let slot_first = keys.poll(now);
+    assert!(slot_first.valid() && slot_first.slot == slot.slot && slot_first.talent.is_none());
     let book = keys.poll(now);
     assert!(book.valid() && book.ability && book.talent == talent.talent && book.slot.is_none());
     keys.accept(talent, now);
@@ -419,6 +424,8 @@ fn talent_requests_are_bounded_exclusive_and_consumed_once() {
     assert_eq!(keys.poll(now).talent, None);
     keys.accept(talent, now);
     keys.accept(slot, now);
+    let talent_first = keys.poll(now);
+    assert!(talent_first.valid() && talent_first.talent == talent.talent && talent_first.slot.is_none());
     let bar = keys.poll(now);
     assert!(bar.valid() && bar.ability && bar.slot == slot.slot && bar.talent.is_none());
     keys.accept(talent, now);
@@ -611,15 +618,15 @@ fn party_queue_preserves_earlier_taps_on_overflow_and_releases_stale_slots() {
         companion: Some(4),
         ..Input::default()
     };
-    for _ in 0..MAX_PARTY_CHANGES {
+    for _ in 0..MAX_COMMANDS {
         keys.accept(cycle, now);
     }
     keys.accept(direct, now);
-    for _ in 0..MAX_PARTY_CHANGES {
+    for _ in 0..MAX_COMMANDS {
         assert!(keys.poll(now).next);
     }
     assert!(!keys.poll(now).changes_party());
-    for _ in 0..MAX_PARTY_CHANGES {
+    for _ in 0..MAX_COMMANDS {
         keys.accept(cycle, now);
     }
     keys.accept(direct, now + STALE);
@@ -669,4 +676,121 @@ fn axes_follow_the_guest_camera_and_taps_are_exactly_once() {
     let late = keys.poll(now + STALE);
     assert!(!late.next && !late.attack);
     assert_eq!(keys.poll(now + STALE * 3).y, 0.);
+}
+
+#[test]
+fn rapid_orders_survive_both_polls_with_the_latest_axes_and_original_targets() {
+    let now = Instant::now();
+    let mut guest = Controls::default();
+    let mut host = Controls::default();
+    let order = Input {
+        caster: Some(19),
+        y: 1.,
+        ..Input::default()
+    };
+    let actions = [
+        Input {
+            attack: true,
+            attack_target: Some(30),
+            ..order
+        },
+        Input {
+            attack: true,
+            attack_target: Some(31),
+            ..order
+        },
+        Input {
+            cycle_enemy: true,
+            ..Input::default()
+        },
+        Input {
+            cycle_enemy: true,
+            ..Input::default()
+        },
+        Input {
+            walk: Some([10., 4., 1.]),
+            ..order
+        },
+        Input {
+            seq: 72,
+            gear: Some(GearAction::Equip {
+                item: 17,
+                marker: 91,
+                slot: u8::MAX,
+            }),
+            ..order
+        },
+    ];
+    for action in actions {
+        guest.accept(action, now);
+    }
+    let moving = Input {
+        x: -0.5,
+        yaw: 1.,
+        zoom: 4.,
+        ..Input::default()
+    };
+    guest.accept(moving, now);
+    for _ in 0..actions.len() {
+        let next = guest.poll(now);
+        assert!(next.valid());
+        assert_eq!((next.x, next.y, next.yaw, next.zoom), (-0.5, 0., 1., 4.));
+        host.accept(next, now);
+    }
+    host.accept(Input::default(), now);
+    for expected in actions {
+        let sent = host.poll(now);
+        assert!(sent.valid());
+        assert_eq!((sent.x, sent.y), (0., 0.));
+        assert_eq!((sent.attack_target, sent.walk), (expected.attack_target, expected.walk));
+        assert_eq!((sent.caster, sent.cycle_enemy), (expected.caster, expected.cycle_enemy));
+        assert_eq!((sent.gear, sent.seq), (expected.gear, expected.seq));
+    }
+    for keys in [&mut guest, &mut host] {
+        let idle = keys.poll(now);
+        assert!(!idle.cycle_enemy && idle.action_count() == 0 && idle.seq == 0);
+    }
+}
+
+#[test]
+fn buffered_commands_expire_individually_and_clear_on_ownership_or_prompt_changes() {
+    let now = Instant::now();
+    let mut keys = Controls::default();
+    let click = |actor, target| Input {
+        caster: Some(actor),
+        interact: Some(target),
+        ..Input::default()
+    };
+    keys.accept(click(7, 1), now);
+    keys.accept(click(7, 2), now + STALE / 2);
+    assert_eq!(keys.poll(now + STALE).interact, Some(2));
+
+    let later = now + STALE;
+    keys.accept(click(7, 3), later);
+    keys.accept(
+        Input {
+            cycle_enemy: true,
+            ..Input::default()
+        },
+        later,
+    );
+    keys.accept(click(7, 4), later);
+    keys.accept(click(8, 5), later);
+    let next = keys.poll(later);
+    assert_eq!((next.caster, next.interact), (Some(8), Some(5)));
+    assert!(!next.cycle_enemy);
+    assert!(keys.poll(later).interact.is_none());
+    keys.accept(click(8, 6), later);
+    for reply in [(1, 1), (2, 1), (2, 3)] {
+        keys.accept(
+            Input {
+                reply: Some(reply),
+                ..Input::default()
+            },
+            later,
+        );
+    }
+    assert_eq!(keys.poll(later).reply, Some((2, 1)));
+    assert_eq!(keys.poll(later).reply, Some((2, 3)));
+    assert_eq!(keys.poll(later).action_count(), 0);
 }

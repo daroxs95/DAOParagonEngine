@@ -37,6 +37,7 @@ impl Plugin for RootMotionPlugin {
             (
                 (step_records, read_capsules, apply, apply_sync)
                     .chain()
+                    .run_if(crate::scripting::world_pass::owns_campaign)
                     .run_if(resource_exists::<SyncRequests>),
                 crate::scripting::performer::places::draw_places.after(apply_sync),
             )

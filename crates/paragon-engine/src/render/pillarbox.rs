@@ -61,14 +61,14 @@ impl std::ops::DerefMut for Pillarbox {
 }
 
 fn follow_modes(
-    mode: Res<State<paragon_core::gui::GameMode>>,
+    mode: Res<State<GameMode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     render_resolution: Option<Res<crate::render::render_scale::RenderResolution>>,
     mut cameras: Query<&mut Camera, With<PathCamera>>,
     mut pillarbox: ResMut<Pillarbox>,
 ) {
     let Ok(window) = windows.single() else { return };
-    let in_mode = matches!(*mode.get(), GameMode::Dialog | GameMode::Cutscene);
+    let in_mode = mode.get().is_dialog_or_cutscene();
     let size = render_resolution.as_deref().map_or_else(
         || (window.physical_width(), window.physical_height()),
         |res| res.effective_size(window),
@@ -193,5 +193,40 @@ fn ultrawide_camera_tracks_dialog_entry_and_exit_at_presentation() {
 impl Pillarbox {
     pub(crate) fn follow_modes_system() -> std::any::TypeId {
         IntoSystem::into_system(follow_modes).system_type()
+    }
+}
+
+#[cfg(all(test, feature = "coop", feature = "gui"))]
+#[test]
+fn guest_shots_use_the_cinematic_viewport_without_switching_the_local_game() {
+    use crate::coop::scene::Playback;
+    let mut app = App::new();
+    use paragon_core::game_modes::game_mode_controller::GameModeController;
+    app.init_resource::<GameModeController>()
+        .add_plugins(crate::modes::ModesPlugin);
+    register(&mut app);
+    app.world_mut().spawn((
+        PrimaryWindow,
+        Window {
+            resolution: (2560, 1080).into(),
+            ..default()
+        },
+    ));
+    let camera = app.world_mut().spawn((Camera::default(), PathCamera)).id();
+    for script_cut in [false, true] {
+        let mut scene = Playback::default();
+        scene.script_cut = script_cut;
+        let mode = scene.mode();
+        app.insert_resource(scene);
+        crate::modes::sync_scene_mode(app.world_mut());
+        app.world_mut().run_schedule(Update);
+        let viewport = app.world().get::<Camera>(camera).unwrap().viewport.as_ref().unwrap();
+        assert_eq!((viewport.physical_position.x, viewport.physical_size.x), (320, 1920));
+        assert_eq!(*app.world().resource::<State<GameMode>>().get(), mode);
+        assert_eq!(app.world().resource::<GameModeController>().mode(), GameMode::Explore);
+        app.world_mut().remove_resource::<Playback>();
+        crate::modes::sync_scene_mode(app.world_mut());
+        app.world_mut().run_schedule(Update);
+        assert!(app.world().get::<Camera>(camera).unwrap().viewport.is_none());
     }
 }

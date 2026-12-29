@@ -3,7 +3,7 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
 use paragon_coop::PresentationEvent as Cue;
 use paragon_core::{
-    animation::play::AdditivePlay,
+    animation::play::{AdditivePlay, Played},
     game::effects::{
         DURATION_INSTANT, EffectData, TYPE_VISUAL_EFFECT,
         engine_adds::VfxPlace,
@@ -21,6 +21,8 @@ use crate::{
     vector::{ToCore, ToGlam},
     world::level::ShownArea,
 };
+
+pub(super) use super::replica::action::prepare_actions;
 
 #[derive(Resource, Default)]
 struct Pending(Vec<Cue>);
@@ -162,10 +164,35 @@ fn capture(
     area: Option<Res<ShownArea>>,
     mut visuals: MessageReader<VisualOrder>,
     mut overlays: MessageReader<AdditivePlay>,
+    mut played: Option<MessageReader<Played>>,
     notices: Option<Notices>,
 ) {
     let gameplay = capture.gameplay();
     let mut pending = capture.active();
+    if let Some(played) = &mut played {
+        if let Some(pending) = pending.as_deref_mut().filter(|_| gameplay) {
+            for &Played {
+                object,
+                row,
+                plays,
+                speed,
+                blend,
+                restart,
+            } in played.read()
+            {
+                pending.push(Cue::Played {
+                    object,
+                    row,
+                    plays,
+                    speed,
+                    blend,
+                    restart,
+                });
+            }
+        } else {
+            played.clear();
+        }
+    }
     if let Some(mut notices) = notices {
         notices.collect(pending.as_deref_mut());
     }
@@ -242,6 +269,10 @@ pub(crate) fn play(world: &mut World, event: &Cue) {
 
 fn deliver(world: &mut World, cue: &Cue, local: fn(&World, u32) -> Option<u32>) -> Option<()> {
     match *cue {
+        Cue::Played { object, plays, .. } => {
+            let id = local(world, object)?;
+            super::replica::action::play(world, id, object, plays)?;
+        }
         Cue::Approval { follower, amount } => {
             let follower = local(world, follower)?;
             world.write_message(ApprovalNotice { follower, amount });

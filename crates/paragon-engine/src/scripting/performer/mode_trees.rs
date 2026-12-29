@@ -356,6 +356,7 @@ mod tests {
         assert_eq!(ticks(&app), before);
         for (row, created) in [(999, false), (152, true), (152, false), (364, true), (364, false)] {
             app.world_mut().write_message(Played {
+                plays: 1,
                 object: creature,
                 row,
                 speed: 1.0,

@@ -8,7 +8,7 @@ use std::io::{self, Read};
 const LIMIT: usize = 64 * 1024;
 
 // Big-endian sequence, clock, metadata mask, changed unit and prop counts, then those
-// records in the order of the base frame. One moving actor costs 21 bytes or less.
+// records in the order of the base frame. The locomotion mix only travels on change.
 const HEADER: usize = 16;
 const POSITION: u8 = 1;
 const FACING: u8 = 2;
@@ -17,6 +17,7 @@ const STATUS: u8 = 8;
 const TARGET: u8 = 16;
 const ANIMATION: u8 = 32;
 const SPEED: u8 = 64;
+const MOTION_MIX: u8 = 128;
 
 fn status(u: &Unit) -> u8 {
     u.dead as u8
@@ -58,6 +59,9 @@ fn unit(out: &mut Vec<u8>, old: &Unit, new: &Unit) -> Option<bool> {
     if old.speed.to_bits() != new.speed.to_bits() {
         mask |= SPEED;
     }
+    if old.motion_mix != new.motion_mix {
+        mask |= MOTION_MIX;
+    }
     if mask == 0 {
         return Some(false);
     }
@@ -90,6 +94,12 @@ fn unit(out: &mut Vec<u8>, old: &Unit, new: &Unit) -> Option<bool> {
     }
     if mask & SPEED != 0 {
         out.extend(new.speed.to_be_bytes());
+    }
+    if mask & MOTION_MIX != 0 {
+        out.push(new.motion_mix.is_some() as u8);
+        if let Some(mix) = new.motion_mix {
+            out.extend(mix);
+        }
     }
     Some(true)
 }
@@ -214,7 +224,7 @@ impl Reader<'_> {
 
     fn unit(&mut self, u: &mut Unit) -> io::Result<()> {
         let mask = self.byte()?;
-        if mask == 0 || mask & 0x80 != 0 {
+        if mask == 0 {
             return Err(invalid());
         }
         if mask & POSITION != 0 {
@@ -251,6 +261,13 @@ impl Reader<'_> {
         }
         if mask & SPEED != 0 {
             u.speed = self.float()?;
+        }
+        if mask & MOTION_MIX != 0 {
+            u.motion_mix = match self.byte()? {
+                0 => None,
+                1 => Some(self.bytes()?),
+                _ => return Err(invalid()),
+            };
         }
         Ok(())
     }
@@ -460,6 +477,30 @@ mod tests {
     }
 
     #[test]
+    fn locomotion_mix_reconciles_then_clears_and_rejects_bad_anchors() {
+        let a = frame();
+        let mut b = a.clone();
+        let mut mix = [0; 16];
+        mix[0] = 21;
+        mix[15] = 200;
+        b.units[0].moving = true;
+        b.units[0].action = 70;
+        b.units[0].motion_mix = Some(mix);
+        let bytes = round_trip(&a, &b);
+        round_trip(&b, &a);
+        let mut c = b.clone();
+        c.units[0].motion_mix.as_mut().unwrap()[15] = 127;
+        assert_eq!(round_trip(&b, &c).len(), HEADER + 5 + 17);
+        for (i, v) in [(17, 2), (16, 22), (1, 255)] {
+            let mut bad = bytes.clone();
+            bad[bytes.len() - i] = v;
+            assert!(decode(&a, &bad, 19).is_err());
+        }
+        b.units[0].moving = false;
+        assert!(!b.valid());
+    }
+
+    #[test]
     fn rejects_stale_oversized_ambiguous_and_non_finite_patches() {
         let a = frame();
         let mut b = frame();
@@ -477,7 +518,7 @@ mod tests {
             (15, 2),          // too many changed props
             (HEADER + 3, 42), // unknown object
             (HEADER + 4, 0),
-            (HEADER + 4, 0x80),  // empty / reserved unit mask
+            (HEADER + 4, 0x80),  // invalid optional mix tag
             (HEADER + 9 + 3, 1), // duplicate object
         ] {
             let mut bad = bytes.clone();

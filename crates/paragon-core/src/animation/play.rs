@@ -73,10 +73,10 @@ pub fn played(
 /// `RootMotion::Init` (0x00A65C80) puts its place and facing at the creature's, the looping row kept included. The
 /// host is told what to show ([`Played`]). An object with no body records nothing, and its clip is taken as started.
 fn play_on_anim_base(world: &mut World, data: &dyn Data, object: u32, row: i32, speed: f32, blend: f32) -> Played {
-    let restart = world
+    let (restart, plays) = world
         .entity_of(object)
         .and_then(|e| world.ecs_mut().get_mut::<crate::animation::playing::PlayingRows>(e))
-        .is_none_or(|mut rows| rows.play(row, Some(data)));
+        .map_or((true, 0), |mut rows| (rows.play(row, Some(data)), rows.plays()));
     if restart {
         begin_root_motion(world, data, object, row, speed);
     } else if let Some(&crate::world::state::object::place::Place {
@@ -88,6 +88,7 @@ fn play_on_anim_base(world: &mut World, data: &dyn Data, object: u32, row: i32, 
     }
     let played = Played {
         object,
+        plays,
         row,
         speed,
         blend,
@@ -136,6 +137,8 @@ pub fn get_playing_animation(current: Option<i32>) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq, bevy_ecs::message::Message)]
 pub struct Played {
     pub object: u32,
+    /// The body's generation at issue time. Several plays may occur before the next snapshot.
+    pub plays: u32,
     pub row: i32,
     pub speed: f32,
     pub blend: f32,
@@ -180,6 +183,7 @@ pub fn play_body(
         speed: random.map_or(speed, |random| play_speed(row, speed, || random.crt_rand())),
         blend: play_blend(blend, || step_ms),
         restart: rows.play(row, data),
+        plays: rows.plays(),
     }
 }
 

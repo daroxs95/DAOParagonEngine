@@ -92,20 +92,17 @@ impl<P> KeptPose<P> {
 /// places the rig after it (a mode that follows which is not explore: a screen, a movie, a cutscene with no camera).
 pub(super) fn keep_conversation_pose(
     dialogue: Res<crate::conversation::dialogue::Dialogue>,
-    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
+    mode: Res<State<paragon_core::gui::GameMode>>,
     mut game: ResMut<GameCamera>,
     mut kept: Local<KeptPose<RigPose>>,
 ) {
     let shown = game
         .is_on()
         .then_some((game.rig.place, game.rig.orientation, game.rig.fov));
-    #[cfg(all(feature = "coop", feature = "gui"))]
-    let remote = playback.is_some();
-    #[cfg(not(all(feature = "coop", feature = "gui")))]
-    let remote = false;
-    if let Some((place, orientation, fov)) =
-        kept.step(remote || dialogue.begun(), remote || dialogue.is_playing(), shown)
-    {
+    // A presented line can already own the camera without running BeginConversation's scripts.
+    let begun = dialogue.begun()
+        || (*mode.get() == paragon_core::gui::GameMode::Dialog && dialogue.mode.shown_line().is_some());
+    if let Some((place, orientation, fov)) = kept.step(begun, dialogue.is_playing(), shown) {
         game.rig.place = place;
         game.rig.orientation = orientation;
         game.rig.fov = fov;

@@ -61,6 +61,15 @@ pub enum PresentationEvent {
         row: i32,
         force: bool,
     },
+    /// A native body action. The generation is the host's wrapping PlayingRows counter.
+    Played {
+        object: u32,
+        row: i32,
+        plays: u32,
+        speed: f32,
+        blend: f32,
+        restart: bool,
+    },
     Floaty {
         object: u32,
         text: String,
@@ -83,6 +92,7 @@ impl PresentationEvent {
             Self::Place { .. }
                 | Self::PlayOnce { .. }
                 | Self::Overlay { .. }
+                | Self::Played { .. }
                 | Self::Floaty { .. }
                 | Self::Damage { .. }
         )
@@ -113,6 +123,20 @@ impl PresentationEvent {
                     && !name.chars().any(char::is_control)
             }
             Self::Place { object, row } | Self::Overlay { object, row, .. } => object_id(object) && table_row(row),
+            Self::Played {
+                object,
+                row,
+                speed,
+                blend,
+                ..
+            } => {
+                // Row zero belongs to the movement graph. Positive blend rates are inverted
+                // to make a Duration, so even finite values close to zero must be bounded.
+                object_id(object)
+                    && (1..=65535).contains(&row)
+                    && speed.abs() <= 32.0
+                    && (blend == -1.0 || blend == 0.0 || (0.001..=100_000.0).contains(&blend))
+            }
             Self::Show { object, id, row } => object_id(object) && id >= 0 && table_row(row),
             Self::Stop { object, id, .. } => object_id(object) && id >= 0,
             Self::PlayOnce {
@@ -158,6 +182,32 @@ impl PresentationEvent {
 #[cfg(test)]
 mod tests {
     use super::PresentationEvent::*;
+
+    #[test]
+    fn body_plays_round_trip_without_allowing_movement_rows_or_unsafe_rates() {
+        let play = |object, row, speed, blend| Played {
+            object,
+            row,
+            speed,
+            blend,
+            restart: false,
+            plays: u32::MAX,
+        };
+        let event = play(1, 120, 1.25, -1.0);
+        assert!(event.valid() && event.transient());
+        let bytes = serde_json::to_vec(&event).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<super::PresentationEvent>(&bytes).unwrap(),
+            event
+        );
+        assert!(play(1, 1, 0., 0.).valid());
+        assert!(!play(0, 120, 1., 8.).valid());
+        assert!(!play(1, 0, 1., 8.).valid());
+        assert!(!play(1, 65536, 1., 8.).valid());
+        assert!(!play(1, 120, f32::NAN, 8.).valid());
+        assert!(!play(1, 120, 1., f32::INFINITY).valid());
+        assert!(!play(1, 120, 1., f32::MIN_POSITIVE).valid());
+    }
 
     #[test]
     fn party_notices_survive_menu_frames_but_reject_invalid_references_and_markup() {

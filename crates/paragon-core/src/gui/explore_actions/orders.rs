@@ -1,10 +1,11 @@
 use super::{
-    KIND_ATTACK, KIND_DESELECT, KIND_SELECT, KIND_TALK, KIND_USE, get_primary_action_kind, get_secondary_action_kind,
-    hostile_target_of_creature,
+    KIND_ATTACK, KIND_DESELECT, KIND_SELECT, KIND_TALK, KIND_USE, get_secondary_action_kind,
+    hostile_target_of_creature, kinds::primary_action_kind_for,
 };
 use crate::game::Game;
 use crate::game::combat::{hostile_to, is_creature};
 use crate::game::commands::{ATTACK, CommandData, START_CONVERSATION};
+use crate::game::party::selection::OrderGroup;
 use crate::scripting::event_types::order_received as order_received_event;
 use crate::scripting::value::OBJECT_INVALID;
 use crate::world::World;
@@ -12,7 +13,7 @@ use crate::world::interact::use_order;
 use crate::world::state::object::ObjectType;
 
 /// The effects flag that bars the player's orders (`GetSelectionFiltered(0x80, ..)`).
-const BARS_ORDERS: i32 = 0x80;
+const BARS_ORDERS: i32 = crate::game::effects::FLAG_DISABLE_INPUT;
 
 /// EVENT_TYPE_ORDER_RECEIVED (`Orders::OrderReceived` 0x007F6370 makes the event 0x5A).
 #[cfg(test)]
@@ -36,57 +37,36 @@ fn body_bag(world: &World, creature: u32) -> Option<u32> {
 ///   with that action.
 /// - any other kind: nothing.
 pub fn perform_action_on_target(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool) {
-    let members = crate::game::party::selection::selection_filtered(f.world, f.tables, BARS_ORDERS);
-    dispatch_action(f, target, kind, secondary, &members);
+    let group = OrderGroup::local(f.world);
+    dispatch_action(f, target, kind, secondary, &group);
 }
 
-/// Run the same primary click for a single independently controlled character.
-/// Only the engine resolves an action. No selection change or client-specified
-/// action code is accepted here.
-#[cfg(feature = "coop")]
-pub fn companion_primary_action(f: &mut Game<'_>, actor: u32, target: u32) {
-    if !crate::game::party::GuestControlled::owns(f.world, actor)
-        || crate::game::effects::queries::effects_flags(f.world, f.tables, actor) & BARS_ORDERS != 0
-        || actor == target
-    {
+fn dispatch_action(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool, group: &OrderGroup<'_>) {
+    let members = group.filtered(f.world, f.tables, BARS_ORDERS);
+    // A companion click names the acting character. Never silently transfer
+    // a talk or use to the next companion if that actor can no longer act.
+    if group.peer().is_some() && kind != KIND_ATTACK && members.first() != Some(&group.leader) {
         return;
     }
-    let kind = get_primary_action_kind(f.world, f.tables, target);
-    if matches!(kind, KIND_USE | KIND_TALK | KIND_ATTACK) {
-        dispatch_action(f, target, kind, false, &[actor]);
-        if kind == KIND_TALK
-            && let Some(id) = f
-                .world
-                .orders(actor)
-                .and_then(|o| {
-                    o.commands
-                        .iter()
-                        .rev()
-                        .find(|c| c.kind == START_CONVERSATION && c.object(0) == target)
-                })
-                .map(|c| c.id)
-            && let Some(entity) = f.world.entity_of(actor)
-        {
-            f.world
-                .ecs_mut()
-                .entity_mut(entity)
-                .insert(crate::game::carry_out::GuestTalkOrder {
-                    command: id,
-                    peer: None,
-                });
-        }
-    }
-}
-
-fn dispatch_action(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool, members: &[u32]) {
     match kind {
         KIND_TALK => {
             if let Some(&speaker) = members.first() {
-                talk_order(f, speaker, target);
+                talk_order(f, speaker, target, group.peer());
             }
         }
         KIND_ATTACK => {
-            for &member in members {
+            for member in members {
+                // Earlier order events can change allegiance or control during this loop.
+                #[cfg(feature = "coop")]
+                if let Some(peer) = group.peer()
+                    && (crate::game::party::GuestControlled::owner(f.world, member) != Some(peer)
+                        || crate::game::effects::queries::effects_flags(f.world, f.tables, member)
+                            & (BARS_ORDERS | crate::game::effects::FLAG_DISABLE_COMBAT)
+                            != 0
+                        || !hostile_to(f.world, target, member))
+                {
+                    continue;
+                }
                 attack_order(f, member, target);
                 // The member's combat data's attack target (+0xC60's +4), written after the order (0x00712A60).
                 if let Some(m) = f.world.creature_mut(member) {
@@ -126,8 +106,26 @@ fn dispatch_action(f: &mut Game<'_>, target: u32, kind: i32, secondary: bool, me
 
 /// `PerformPrimaryActionOnTargetUnderCursor` (0x007132B0): the primary kind of the cursor's object, carried out.
 pub fn perform_primary_action(game: &mut Game<'_>, target: u32) {
-    let kind = get_primary_action_kind(game.world, game.tables, target);
-    perform_action_on_target(game, target, kind, false);
+    let group = OrderGroup::local(game.world);
+    perform_primary_action_for(game, target, &group, false);
+}
+
+/// Resolve a primary click against the acting player's character. A direct
+/// attack must never turn into a conversation or looting when the target changes.
+pub fn perform_primary_action_for(game: &mut Game<'_>, target: u32, group: &OrderGroup<'_>, attack_only: bool) -> bool {
+    let kind = primary_action_kind_for(game.world, game.tables, group.leader, target);
+    if !matches!(kind, KIND_ATTACK | KIND_TALK | KIND_USE) || (attack_only && kind != KIND_ATTACK) {
+        return false;
+    }
+    if group.peer().is_some()
+        && kind == KIND_ATTACK
+        && (crate::game::party::membership::in_party(game.world, target)
+            || !hostile_to(game.world, target, group.leader))
+    {
+        return false;
+    }
+    dispatch_action(game, target, kind, false, group);
+    true
 }
 
 /// `PerformSecondaryActionOnTargetUnderCursor` (0x00713300) and `PerformSecondaryActionOnTarget` (0x00713390): the
@@ -183,7 +181,7 @@ pub fn order_received(game: &mut Game<'_>, creature: u32, object: u32) {
 /// override -1)` (`0069eef8 PUSH 0x1 / PUSH -0x1 / PUSH 0x0 (player issued) / PUSH EDX / PUSH EAX / PUSH ESI / PUSH
 /// 0x12`): not the player's, so no PLAYER_COMMAND_ADDED, and commands.gda's row 18 (2 in both columns) hard-clears
 /// first, static commands kept: a second click does not queue a second conversation. Then `Orders::OrderReceived`.
-fn talk_order(f: &mut Game<'_>, speaker: u32, target: u32) {
+fn talk_order(f: &mut Game<'_>, speaker: u32, target: u32, _peer: Option<u64>) {
     if !is_creature(f.world, speaker) || !is_creature(f.world, target) || hostile_to(f.world, target, speaker) {
         return;
     }
@@ -196,7 +194,23 @@ fn talk_order(f: &mut Game<'_>, speaker: u32, target: u32) {
         strings: vec![String::new()],
         ..CommandData::default()
     };
-    crate::game::commands::queue::queue_new_command(f, speaker, order, -1, false);
+    let _queued = crate::game::commands::queue::queue_new_command(f, speaker, order, -1, false);
+    // The successful back insertion identifies this precise click. Record its
+    // origin before OrderReceived can run scripts that replace the queue.
+    #[cfg(feature = "coop")]
+    if _queued
+        && let Some(peer) = _peer
+        && let Some(command) = f.world.orders(speaker).and_then(|o| o.commands.back()).map(|c| c.id)
+        && let Some(entity) = f.world.entity_of(speaker)
+    {
+        f.world
+            .ecs_mut()
+            .entity_mut(entity)
+            .insert(crate::game::carry_out::GuestTalkOrder {
+                command,
+                peer: Some(peer),
+            });
+    }
     order_received(f, speaker, target);
 }
 

@@ -128,12 +128,11 @@ pub(super) fn advance_roof_fade(
     game: Res<crate::camera::GameCamera>,
     mut tests: MessageReader<crate::camera::RoofTest>,
     mut scenes: MessageReader<paragon_core::game_modes::roof_fade::ShowRoofsForScene>,
-    mode: Res<paragon_core::game_modes::game_mode_controller::GameModeController>,
+    mode: Res<State<paragon_core::gui::GameMode>>,
     cutoff: Res<Cutoff>,
     mut fade: ResMut<RoofFade>,
     mut scene_cutoff: ResMut<SceneCutoff>,
     mut was_released: Local<bool>,
-    #[cfg(all(feature = "coop", feature = "gui"))] playback: Option<Res<crate::coop::scene::Playback>>,
 ) {
     // The frame's tests (`IsCameraAboveRoofCutoff` 0x0076F6E0 against the area's height): a reset's and the update's
     // own, the last of each.
@@ -154,9 +153,7 @@ pub(super) fn advance_roof_fade(
         *was_released = false;
         // In explore and combat, whose camera controller makes the tests (0x0076F5A0): the fade set at once by a
         // reset's, started as the frame's answer changes; in any other mode it only advances.
-        let explore = mode.mode().is_explore_or_combat();
-        #[cfg(all(feature = "coop", feature = "gui"))]
-        let explore = explore && playback.is_none();
+        let explore = mode.get().is_explore_or_combat();
         let prev = (fade.above, fade.value);
         fade.bypass_change_detection()
             .update(explore, above, reset, time.delta_secs());
@@ -250,6 +247,7 @@ mod tests {
         world.init_resource::<Time<crate::frame::Frame>>();
         world.init_resource::<Messages<crate::camera::RoofTest>>();
         paragon_core::world::World::install(&mut world);
+        world.insert_resource(State::new(paragon_core::gui::GameMode::Explore));
         world.init_resource::<RoofFade>();
         world.init_resource::<SceneCutoff>();
         world.insert_resource(Cutoff {

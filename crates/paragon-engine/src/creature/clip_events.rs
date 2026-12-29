@@ -67,7 +67,12 @@ impl Plugin for ClipEventsPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ClipEventCrossed>()
             .add_message::<MovementAnimEvent>()
-            .add_systems(First, dispatch::collect_marks)
+            // Guest clips can play sounds, but their attack/equip marks must
+            // never enqueue a second gameplay effect or accumulate on pause.
+            .add_systems(
+                First,
+                dispatch::collect_marks.run_if(crate::scripting::world_pass::owns_campaign),
+            )
             // `CCObject::DispatchAnimationEvents` (0x0069A600) is the client pass's (the head of each creature's client
             // update, before its `UpdateMovement`), which `GameModeController::Update` (0x00641F90) runs before
             // `World_Update`: the events the animation raised since the last hand-out (last frame's PostUpdate here)
@@ -76,8 +81,9 @@ impl Plugin for ClipEventsPlugin {
                 crate::scripting::world_pass::ClientPass,
                 (
                     (
-                        hand_out,
-                        crate::creature::clipset::finish_world_clips,
+                        hand_out.run_if(crate::scripting::world_pass::owns_campaign),
+                        crate::creature::clipset::finish_world_clips
+                            .run_if(crate::scripting::world_pass::owns_campaign),
                         crate::scripting::performer::combat_moves::finish_overlays,
                     )
                         .chain()

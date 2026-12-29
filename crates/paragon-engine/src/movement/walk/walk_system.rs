@@ -12,6 +12,8 @@ mod frame;
 mod placement;
 
 pub use animation::step_move_weights;
+#[cfg(feature = "coop")]
+pub(crate) use animation::{MotionClip, capture_mix, show_motion};
 pub(super) use frame::*;
 pub(crate) use placement::{StepInput, step_and_snap, write_place};
 

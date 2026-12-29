@@ -25,8 +25,8 @@ use tokio::{
 };
 
 pub(super) const PREFIX: &str = "DAO3:";
-const ALPN: &[u8] = b"paragon/dao/native/8";
-const LOBBY_ALPN: &[u8] = b"paragon/dao/lobby/8";
+const ALPN: &[u8] = b"paragon/dao/native/9";
+const LOBBY_ALPN: &[u8] = b"paragon/dao/lobby/9";
 const LAN_PORT: u16 = 39775;
 const APPROVAL: Duration = Duration::from_secs(45);
 type Approve = Arc<dyn Fn(u16) -> bool + Send + Sync>;

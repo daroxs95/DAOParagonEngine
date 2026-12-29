@@ -246,14 +246,8 @@ impl Input {
         self.next || self.companion.is_some() || self.selection.is_some() || self.toggle_all
     }
 
-    fn valid(self) -> bool {
-        let switches = [
-            self.next,
-            self.companion.is_some(),
-            self.selection.is_some(),
-            self.toggle_all,
-        ];
-        let actions = [
+    fn action_count(&self) -> usize {
+        [
             self.ability,
             self.attack,
             self.pick.is_some(),
@@ -261,6 +255,18 @@ impl Input {
             self.reply.is_some(),
             self.walk.is_some(),
             self.gear.is_some(),
+        ]
+        .into_iter()
+        .filter(|&active| active)
+        .count()
+    }
+
+    fn valid(self) -> bool {
+        let switches = [
+            self.next,
+            self.companion.is_some(),
+            self.selection.is_some(),
+            self.toggle_all,
         ];
         self.x.abs() <= 1.
             && self.y.abs() <= 1.
@@ -272,7 +278,7 @@ impl Input {
             && (!self.inclusive || self.companion.is_some() || self.selection.is_some())
             && self.caster.is_none_or(object_id)
             && self.attack_target.is_none_or(|id| self.attack && object_id(id))
-            && actions.into_iter().filter(|&active| active).count() <= 1
+            && self.action_count() <= 1
             && self.reply.is_none_or(|(generation, choice)| {
                 generation != 0
                     && choice <= DialogueView::MAX_REPLIES
@@ -309,69 +315,85 @@ impl Input {
 }
 
 const STALE: Duration = Duration::from_millis(450);
-// At one change per 33 ms network tick, even a full queue fits within the freshness window.
-const MAX_PARTY_CHANGES: usize = 8;
+// At one command per 33 ms network tick, even a full queue fits within the freshness window.
+const MAX_COMMANDS: usize = 8;
 
-/// Taps survive a render tick between two network ticks, but not a load, a disconnect or a stall.
+/// Keep the latest continuous controls and desired pause state, but deliver discrete
+/// presses once and in order. Both ends discard the whole buffer on an epoch reset.
 #[derive(Default)]
 struct Controls {
     axes: Option<(Input, Instant)>,
     pause: Option<(Instant, bool, Option<u32>)>,
-    switches: VecDeque<(Instant, Input)>,
-    cycle_enemy: Option<Instant>,
-    // Keep an action and its caster, modifiers and target together across neutral frames.
-    action: Option<(Instant, Input)>,
+    commands: VecDeque<(Instant, Input)>,
 }
 
 impl Controls {
-    fn expire_switches(&mut self, now: Instant) {
+    fn retain_selection(&mut self) {
+        self.commands.retain(|(_, order)| order.changes_party());
+        self.axes = None;
+        self.pause = None;
+    }
+
+    fn expire(&mut self, now: Instant) {
         while self
-            .switches
+            .commands
             .front()
             .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STALE)
         {
-            self.switches.pop_front();
+            self.commands.pop_front();
         }
     }
 
     fn accept(&mut self, input: Input, now: Instant) {
+        self.expire(now);
         if input.changes_party() {
-            // Shift, cycle and select-all depend on the result of earlier changes.
-            self.expire_switches(now);
-            if self.switches.len() >= MAX_PARTY_CHANGES {
+            // The new selection depends on earlier changes, but invalidates orders
+            // and movement sampled for the previous group.
+            self.retain_selection();
+        } else {
+            self.axes = Some((input, now));
+            if let Some(caster) = input.caster
+                && (self.pause.is_some_and(|(_, _, id)| id != Some(caster))
+                    || self
+                        .commands
+                        .iter()
+                        .any(|(_, order)| order.caster.is_some_and(|id| id != caster)))
+            {
+                // An ownership change also invalidates unbound target cycles in
+                // this batch. A neutral controls sample has no caster at all.
+                self.commands.retain(|(_, order)| order.changes_party());
+                self.pause = None;
+            }
+            if let Some(desired) = input.pause {
+                self.pause = Some((now, desired, input.caster));
+            }
+            if input.action_count() == 0 && !input.cycle_enemy {
                 return;
             }
-            self.switches.push_back((now, input));
-            // A pending order for the old party must never be applied to the new group.
-            self.axes = None;
-            self.pause = None;
-            self.cycle_enemy = None;
-            self.action = None;
-            return;
+            // A new conversation prompt supersedes queued orders from the world
+            // or an earlier prompt. A neutral frame must not discard a reply.
+            let prompt = input.reply.map(|r| r.0);
+            if prompt.is_some() {
+                self.pause = None;
+            }
+            if self
+                .commands
+                .back()
+                .is_some_and(|(_, order)| order.reply.map(|r| r.0) != prompt)
+            {
+                self.commands.clear();
+            }
         }
-        self.axes = Some((input, now));
-        if let Some(desired) = input.pause {
-            self.pause = Some((now, desired, input.caster));
-        }
-        if input.cycle_enemy {
-            self.cycle_enemy = Some(now);
-        }
-        if input.attack
-            || input.ability
-            || input.pick.is_some()
-            || input.gear.is_some()
-            || input.interact.is_some()
-            || input.reply.is_some()
-            || input.walk.is_some()
-        {
-            self.action = Some((now, input));
+        if self.commands.len() < MAX_COMMANDS {
+            self.commands.push_back((now, input));
         }
     }
+
     fn poll(&mut self, now: Instant) -> Input {
         let fresh = |at: Instant| now.saturating_duration_since(at) < STALE;
-        // Send the change separately. Later taps keep their original caster and expiry.
-        self.expire_switches(now);
-        if let Some((_, switch)) = self.switches.pop_front() {
+        self.expire(now);
+        let pending = self.commands.pop_front().map(|(_, input)| input);
+        if let Some(switch) = pending.filter(Input::changes_party) {
             return Input {
                 next: switch.next,
                 companion: switch.companion,
@@ -383,9 +405,8 @@ impl Controls {
         }
         let mut input = self.axes.filter(|(_, t)| fresh(*t)).map(|(i, _)| i).unwrap_or_default();
         let pause = self.pause.take().filter(|(at, ..)| fresh(*at));
-        input.cycle_enemy = self.cycle_enemy.take().is_some_and(fresh);
-        let pending = self.action.take().filter(|(at, _)| fresh(*at));
-        let action = pending.map(|(_, i)| i).unwrap_or_default();
+        let action = pending.unwrap_or_default();
+        input.cycle_enemy = action.cycle_enemy;
         // Replies survive neutral frames, never repeat with held movement and never
         // carry a queued pause, party change or action into the conversation.
         if action.reply.is_some() {
@@ -395,7 +416,11 @@ impl Controls {
             };
         }
         input.reply = None;
-        input.caster = pending.map_or_else(|| pause.and_then(|(_, _, id)| id), |(_, i)| i.caster);
+        input.caster = if action.action_count() != 0 {
+            action.caster
+        } else {
+            pause.and_then(|(_, _, id)| id)
+        };
         // Never relabel a pause request as belonging to a different character.
         input.pause = pause.and_then(|(_, state, id)| (id == input.caster).then_some(state));
         input.pick = action.pick;

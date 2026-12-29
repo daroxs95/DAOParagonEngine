@@ -92,6 +92,22 @@ pub(super) fn next_animation_clip(rows: &PlayingRows, performer: Option<&Perform
     performer?.clips.get(&row).map(|&(node, _)| node)
 }
 
+/// The visual part of a start, stop or standing turn. Only the movement controller
+/// sets the accompanying root motion, separately from this handoff.
+pub(super) fn show_transition(
+    performer: Option<&Performer>,
+    rows: &mut PlayingRows,
+    player: &mut AnimationPlayer,
+    transitions: &mut ClipSet,
+    node: AnimationNodeIndex,
+    rate: f32,
+) {
+    let next = next_animation_clip(rows, performer);
+    transitions
+        .play_transition(rows, player, node, MOVE_BLEND, next)
+        .set_speed(rate);
+}
+
 /// The stop clip's row the chooser gives (`GetTransitionClipId` 0x00A69BA0), 0 for none.
 pub(super) fn stop_row_of(controller: &MovementController<AnimationNodeIndex>) -> i32 {
     paragon_core::ai::movement::transition::stop_row(controller.anim.stop_row()).unwrap_or(0)
@@ -137,8 +153,7 @@ pub(super) fn enter_stop(
             },
         );
     }
-    let next = next_animation_clip(rows, performer);
-    transitions.play_transition(rows, player, node, MOVE_BLEND, next);
+    show_transition(performer, rows, player, transitions, node, 1.0);
     Some(Held {
         kind: Kind::Stop,
         row,
@@ -198,8 +213,7 @@ pub(super) fn enter_start(
                     },
                 );
             }
-            let next = next_animation_clip(rows, performer);
-            transitions.play_transition(rows, player, node, MOVE_BLEND, next);
+            show_transition(performer, rows, player, transitions, node, 1.0);
             Some(Held {
                 kind: Kind::Start,
                 row,

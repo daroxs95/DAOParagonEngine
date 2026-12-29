@@ -205,6 +205,12 @@ impl ClipSet {
         self.movement.enabled && (self.movement.deactivating || self.movement.motion_deactivating)
     }
 
+    /// The resolved weights after the last movement and animation steps.
+    #[cfg(feature = "coop")]
+    pub(crate) fn movement_blend(&self) -> Option<&super::MovementBlend> {
+        self.movement.enabled.then_some(&self.movement)
+    }
+
     /// Updates hierarchical movement group weights `(walk, run, walk_forward, walk_backward)` and active leaf weights.
     pub(crate) fn set_movement_group_state(
         &mut self,

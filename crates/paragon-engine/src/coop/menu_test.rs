@@ -19,7 +19,8 @@ pub(super) fn install(app: &mut App, mode: &Mode) {
         && std::env::var("PARAGON_COOP_PAIR").as_deref() != Ok("1")
         && super::scratch(settings).is_ok()
     {
-        app.add_systems(Last, capture_scene);
+        // Queue before the platform captures the final drawable, like a normal screenshot.
+        app.add_systems(Last, capture_scene.in_set(crate::frame::LastPhase::Screenshot));
         return;
     }
     if input.as_deref() != Ok("1") {

@@ -114,6 +114,17 @@ pub(crate) struct Playback {
     previous_fade: Option<(u32, f32)>,
 }
 
+impl Playback {
+    /// Camera and rendering use the host's shot mode without running its game-mode scripts.
+    pub(crate) fn mode(&self) -> GameMode {
+        if self.script_cut {
+            GameMode::Cutscene
+        } else {
+            GameMode::Dialog
+        }
+    }
+}
+
 pub(super) fn receive(world: &mut World, update: &GuestUpdate) {
     // A jitter gap is not a stop event. The checkpoint or the next world record
     // owns the transition, even if a menu has hidden the dialogue movie.
@@ -199,6 +210,7 @@ pub(super) fn receive(world: &mut World, update: &GuestUpdate) {
             }),
     };
     world.insert_resource(playback);
+    crate::modes::sync_scene_mode(world);
     let Some(line) = scene.line else {
         *rules::rules_mut(world)
             .conversation_state_mut()
@@ -299,6 +311,7 @@ pub(super) fn stop(world: &mut World) {
             rules::rules_mut(world).tell(paragon_core::game_modes::roof_fade::ShowRoofsForScene { restore: true });
         }
         replica::end_scene(world);
+        crate::modes::sync_scene_mode(world);
     }
 }
 

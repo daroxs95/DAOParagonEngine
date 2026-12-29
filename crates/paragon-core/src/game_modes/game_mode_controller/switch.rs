@@ -24,6 +24,21 @@ impl World {
     /// switch made, if any: a forced re-entry of the current mode is one, which comparing the mode before and after
     /// would miss.
     pub fn update_game_mode(&mut self, host: &mut dyn FrameHost) -> Option<Switch> {
+        // A remote campaign publishes its conversations and cuts as scene
+        // events. Only this machine's own screens can request a local switch.
+        if crate::frame::RemoteCampaign::active(self)
+            && (!self.game_mode_controller().requests.is_empty()
+                || !self.game_mode_controller().base_mode.is_explore_or_combat())
+        {
+            let controller = self.game_mode_controller_mut();
+            controller
+                .requests
+                .retain(|r| matches!(r.mode, GameMode::Gui | GameMode::CharGen | GameMode::Pregame));
+            if !controller.base_mode.is_explore_or_combat() {
+                controller.base_mode = GameMode::Explore;
+                controller.base_force = false;
+            }
+        }
         let controller = self.game_mode_controller();
         let queue_waiting = !controller.requests.is_empty();
         // Fast path for steady-state frames: empty queue and unforced base request for the current mode cannot switch,
@@ -184,7 +199,7 @@ impl World {
             left: old,
         };
         let module = self.module();
-        if module == OBJECT_INVALID {
+        if module == OBJECT_INVALID || crate::frame::RemoteCampaign::active(self) {
             return Some(switch);
         }
         let event = module_event(module, GAMEMODE_CHANGE, vec![module], vec![mode as i32, old as i32]);

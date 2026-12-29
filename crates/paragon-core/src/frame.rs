@@ -130,7 +130,9 @@ use crate::scripting::events::Dispatched;
 pub use creature::{DirectUpdateHost, Turn, UpdateRun, turn_of, update_out_of_turn};
 pub use objects::{object_update, update_step};
 pub use pass::{Pass, begin, update_creatures};
-pub use schedule::{Declared, FRAME, FrameRun, Gate, Step, client_parts, drain, mode_update, walk_frame};
+pub use schedule::{
+    Declared, FRAME, FrameRun, Gate, RemoteCampaign, Step, client_parts, drain, mode_update, walk_frame,
+};
 
 /// What the creatures' updates ask of the host: its level's rooms and sight, and the schedules for a direct call.
 /// Each answer is of the game as it stands at the question: a door a script of the frame's drain or an earlier object's

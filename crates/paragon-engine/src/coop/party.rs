@@ -12,7 +12,7 @@ use paragon_core::{
         abilities::gate,
         combat::{self, HEALTH, ability},
         commands::{CommandData, Location, MOVE_TO_LOCATION},
-        effects::{FLAG_DISABLE_COMBAT, FLAG_DISABLE_INPUT, FLAG_MOVEMENT_DISABLED, queries::effects_flags},
+        effects::{FLAG_DISABLE_INPUT, FLAG_MOVEMENT_DISABLED, queries::effects_flags},
         party::{GuestControlled, follow, membership, selection},
     },
     gui::{GameMode, explore_actions},
@@ -83,11 +83,6 @@ struct Member {
 #[derive(Resource, Default)]
 struct Seats(std::collections::BTreeMap<u64, Seat>);
 
-/// The marker also remains available to synchronous interaction handlers
-/// while drive_for has borrowed a seat out of the roster to dispatch orders.
-#[derive(Component)]
-struct GuestPeer(u64);
-
 struct Seat {
     /// Always nonempty. The first member owns the camera, quickbar and targeting cursor.
     members: Vec<Member>,
@@ -114,11 +109,7 @@ pub(crate) fn owner(world: &World, actor: u32) -> Option<u64> {
     if !rules::has_rules(world) {
         return None;
     }
-    let w = rules::rules(world);
-    if !GuestControlled::owns(w, actor) {
-        return None;
-    }
-    Some(world.get::<GuestPeer>(w.entity_of(actor)?)?.0)
+    GuestControlled::owner(rules::rules(world), actor)
 }
 
 fn available(w: &Rules, peer: u64, id: u32, area: u32) -> bool {
@@ -301,6 +292,19 @@ fn in_scene(w: &Rules, actor: u32, target: u32) -> bool {
         && (w.creature(target).is_some() || w.placeable(target).is_some())
 }
 
+/// Both move clicks and aimed points are rechecked against the host's walkable
+/// surface. Preserve the native aim point and snap move orders to the ground.
+fn ground_pick(w: &Rules, at: [f32; 3]) -> Option<[f32; 3]> {
+    if !at.iter().all(|n| n.abs() <= 1_000_000.) {
+        return None;
+    }
+    let hit = w
+        .ecs()
+        .get_resource::<crate::movement::ground::Ground>()?
+        .ground_height(at)?;
+    ((hit.point[2] - at[2]).abs() <= 1.).then_some(hit.point)
+}
+
 fn queue(game: &mut Game<'_>, caster: u32, id: i32, item: u32, pick: CursorPick) -> &'static str {
     let (target, point) = match pick {
         CursorPick::Object(id) => (id, None),
@@ -333,15 +337,8 @@ fn pick_aim(
             return "";
         }
         AimPick::Object(id) if in_scene(game.world, actor, id) => (Some(id), None),
-        AimPick::Point(at) if at.iter().all(|n| n.abs() <= 1_000_000.) => {
-            // Recheck the walkable surface in the host's current area, without
-            // replacing the game's own range, approach or cone rules.
-            let walkable = game
-                .world
-                .ecs()
-                .get_resource::<crate::movement::ground::Ground>()
-                .and_then(|ground| ground.ground_height(at))
-                .is_some_and(|h| (h.point[2] - at[2]).abs() <= 1.);
+        AimPick::Point(at) => {
+            let walkable = ground_pick(game.world, at).is_some();
             if !targeting::aim_record_valid(aim.target_type, targeting::Pointed::Ground { walkable }) {
                 return "";
             }
@@ -382,11 +379,13 @@ fn pick_aim(
 
 #[cfg(test)]
 fn act(game: &mut Game<'_>, actor: u32, locked: Option<u32>, pending: &mut Option<Aim>, input: Input) -> &'static str {
-    group_action(game, &[actor], locked, pending, input)
+    // The test driver uses connection 1, including attempts on an unclaimed actor.
+    group_action(game, 1, &[actor], locked, pending, input)
 }
 
 fn group_action(
     game: &mut Game<'_>,
+    peer: u64,
     selected: &[u32],
     locked: Option<u32>,
     pending: &mut Option<Aim>,
@@ -397,59 +396,31 @@ fn group_action(
     if input.caster != Some(actor) {
         return "";
     }
-    if let Some(at) = input.walk {
-        if at.iter().all(|n| n.abs() <= 1_000_000.)
-            && let Some(ground) = game.world.ecs().get_resource::<crate::movement::ground::Ground>()
-            && let Some(hit) = ground.ground_height(at)
-            && (hit.point[2] - at[2]).abs() <= 1.
-            && effects_flags(game.world, game.tables, actor) & (FLAG_DISABLE_INPUT | FLAG_MOVEMENT_DISABLED) == 0
-        {
-            // Native move_click always runs, independent of the host's keyboard walk toggle.
-            follow::guest_group_move(game, Vec3::from_array(hit.point).core(), true, selected);
-        }
+    let Some(group) = selection::OrderGroup::for_peer(game.world, peer, selected) else {
         return "";
-    }
-
-    if let Some(target) = input.interact {
-        if in_scene(game.world, actor, target) {
-            *pending = None;
-            let peer = owner(game.world.ecs(), actor);
-            explore_actions::companion_primary_action(game, actor, target);
-            // Attribute the validated talk command now. Its approach may finish
-            // after the guest changes companions or the host changes selection.
-            if let Some(peer) = peer
-                && let Some(entity) = game.world.entity_of(actor)
-                && let Some(mut order) = game
-                    .world
-                    .ecs_mut()
-                    .get_mut::<paragon_core::game::carry_out::GuestTalkOrder>(entity)
-                && order.peer.is_none()
-            {
-                order.peer = Some(peer);
-            }
+    };
+    if let Some(at) = input.walk {
+        if let Some(point) = ground_pick(game.world, at) {
+            follow::move_click_for(game, Vec3::from_array(point).core(), &group);
         }
         return "";
     }
     if let Some((generation, pick)) = input.pick {
         return pick_aim(game, actor, pending, generation, pick);
     }
-    if input.attack {
-        let Some(target) = input.attack_target.filter(|&target| {
-            in_scene(game.world, actor, target)
-                && !game.world.creature_dead(target)
-                && !membership::in_party(game.world, target)
-                && combat::hostile_to(game.world, target, actor)
-        }) else {
-            return "";
+    if input.attack || input.interact.is_some() {
+        let target = if input.attack {
+            input.attack_target
+        } else {
+            input.interact
         };
-        *pending = None;
-        for &member in selected {
-            if GuestControlled::owns(game.world, member)
-                && effects_flags(game.world, game.tables, member) & (FLAG_DISABLE_INPUT | FLAG_DISABLE_COMBAT) == 0
-                && combat::hostile_to(game.world, target, member)
-            {
-                GuestControlled::attack(game, member, target);
-            }
+        // The campaign's controlled character is never a companion click target.
+        // Ally spell picks use the native targeting rules above.
+        if let Some(target) = target.filter(|&target| {
+            target != selection::controlled(game.world.party_state()) && in_scene(game.world, actor, target)
+        }) && explore_actions::perform_primary_action_for(game, target, &group, input.attack)
+        {
+            *pending = None;
         }
         return "";
     }
@@ -537,7 +508,7 @@ fn steer(game: &mut Game<'_>, actor: u32, direction: Vec2, now: i64) -> Option<W
         })
 }
 
-fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
+fn update(world: &mut World, peer: u64, seat: &mut Seat, input: GuestInput) {
     let now = rules::rules(world).world_ms();
     let actor = seat.primary();
     if input.cycle_enemy || seat.target.is_some() {
@@ -568,7 +539,7 @@ fn update(world: &mut World, seat: &mut Seat, input: GuestInput) {
         seat.wait_for_neutral = direction.is_some();
         let selected = seat.ids().collect::<Vec<_>>();
         let result = rules::with_game(world, |f| {
-            group_action(&mut f.game, &selected, seat.target, &mut seat.aim, action)
+            group_action(&mut f.game, peer, &selected, seat.target, &mut seat.aim, action)
         })
         .unwrap_or("");
         seat.notice = (!result.is_empty()).then_some((result, now + 1400));
@@ -654,7 +625,7 @@ fn release_member(world: &mut World, peer: u64, mut member: Member, cancel_walk:
     // A replacement world may reuse entity and object IDs. An old seat must
     // never detach the marker or cancel a walk claimed by a new peer.
     if world
-        .get::<GuestPeer>(member.entity)
+        .get::<GuestControlled>(member.entity)
         .is_none_or(|owner| owner.0 != peer)
     {
         return;
@@ -663,7 +634,7 @@ fn release_member(world: &mut World, peer: u64, mut member: Member, cancel_walk:
         stop_member(world, &mut member);
     }
     if let Ok(mut entity) = world.get_entity_mut(member.entity) {
-        entity.remove::<(GuestControlled, GuestPeer)>();
+        entity.remove::<GuestControlled>();
     }
 }
 
@@ -674,7 +645,7 @@ fn release(world: &mut World, peer: u64, seat: Seat, cancel_walk: bool) {
 }
 
 fn claim(world: &mut World, peer: u64, actor: u32, entity: Entity) -> Member {
-    world.entity_mut(entity).insert((GuestControlled, GuestPeer(peer)));
+    world.entity_mut(entity).insert(GuestControlled(peer));
     // The old follower may still be walking to a formation slot. Preserve other scripted orders.
     let following = moves(rules::rules(world), actor)
         .find(|c| !c.player_issued && c.flag(FLAG_FOLLOW))
@@ -893,7 +864,7 @@ pub(super) fn drive_for(world: &mut World, peer: u64, input: Option<GuestInput>)
         stop(world, &mut seat);
         seat.notice = blocked_switch.map(|reason| (reason, rules::rules(world).world_ms() + 1800));
     } else if !changed {
-        update(world, &mut seat, input);
+        update(world, peer, &mut seat, input);
     }
     let result = view(world, &seat);
     world.get_resource_or_init::<Seats>().0.insert(peer, seat);
@@ -1024,7 +995,7 @@ mod tests {
             interact: Some(target),
             ..Default::default()
         };
-        act(&mut Game::bare(&mut w), b, None, &mut None, click);
+        group_action(&mut Game::bare(&mut w), 20, &[b], None, &mut None, click);
         let speaker = w.entity_of(b).unwrap();
         assert_eq!(w.ecs().get::<GuestTalkOrder>(speaker).unwrap().peer, Some(20));
         assert!(w.ecs().get::<GuestTalkOrder>(w.entity_of(hero).unwrap()).is_none());
@@ -1032,6 +1003,92 @@ mod tests {
         assert_eq!(drive_for(w.ecs_mut(), 30, Some(join)).actor, Some(b));
         assert_eq!(owner(w.ecs(), b), Some(30));
         assert_eq!(w.ecs().get::<GuestTalkOrder>(speaker).unwrap().peer, Some(20));
+    }
+
+    #[test]
+    fn primary_clicks_reject_mixed_or_reassigned_groups_before_queuing_commands() {
+        let (mut w, hero, a, b) = party();
+        let join = Some(GuestInput::default());
+        assert_eq!(drive_for(w.ecs_mut(), 10, join).actor, Some(a));
+        assert_eq!(drive_for(w.ecs_mut(), 20, join).actor, Some(b));
+        let area = w.place(a).unwrap().area;
+        let npc = w.add(ObjectType::Creature, "speaker", "", area, Position::ZERO);
+        w.store_property(npc, HEALTH, PropertyValue::Current, 15.);
+        w.get_mut(npc).unwrap().dialog.conversation = "greeting".into();
+        let click = |w: &mut Rules, group: &[u32]| {
+            group_action(
+                &mut Game::bare(w),
+                10,
+                group,
+                None,
+                &mut None,
+                Input {
+                    caster: Some(group[0]),
+                    interact: Some(npc),
+                    ..default()
+                },
+            );
+        };
+        for group in [&[a, b][..], &[a, hero], &[b], &[hero]] {
+            click(&mut w, group);
+        }
+        drive_for(w.ecs_mut(), 10, None);
+        assert_eq!(drive_for(w.ecs_mut(), 30, join).actor, Some(a));
+        click(&mut w, &[a]);
+        for member in [hero, a, b] {
+            assert!(w.orders(member).unwrap().commands.is_empty());
+        }
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
+    }
+
+    #[test]
+    fn primary_and_direct_attacks_share_the_native_click_and_cannot_bypass_stealth() {
+        let (mut w, hero, a, b) = party();
+        let join = Some(GuestInput::default());
+        assert_eq!(drive_for(w.ecs_mut(), 10, join).actor, Some(a));
+        assert_eq!(drive_for(w.ecs_mut(), 20, join).actor, Some(b));
+        let area = w.place(a).unwrap().area;
+        let foe = w.add(ObjectType::Creature, "enemy", "", area, Position::ZERO);
+        w.store_property(foe, HEALTH, PropertyValue::Current, 15.);
+        w.set_group_hostility(0, 1, 1);
+        w.set_group_id(foe, 1);
+        let click = |w: &mut Rules| {
+            let mut game = Game::bare(w);
+            explore_actions::perform_primary_action(&mut game, foe);
+            for (peer, actor, direct) in [(10, a, true), (20, b, false)] {
+                group_action(
+                    &mut game,
+                    peer,
+                    &[actor],
+                    None,
+                    &mut None,
+                    Input {
+                        caster: Some(actor),
+                        attack: direct,
+                        attack_target: direct.then_some(foe),
+                        interact: (!direct).then_some(foe),
+                        ..default()
+                    },
+                );
+            }
+        };
+        w.creature_mut(foe).unwrap().concealment.stealth_mode = 1;
+        click(&mut w);
+        for member in [hero, a, b] {
+            assert!(w.orders(member).unwrap().commands.is_empty());
+            assert_eq!(w.creature(member).unwrap().combat.attack_target(), None);
+        }
+        w.creature_mut(foe).unwrap().concealment.stealth_mode = 0;
+        click(&mut w);
+        for member in [hero, a, b] {
+            let commands = &w.orders(member).unwrap().commands;
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].kind, paragon_core::game::commands::ATTACK);
+            assert_eq!(commands[0].objects, [foe]);
+            assert!(commands[0].player_issued);
+            assert_eq!(w.creature(member).unwrap().combat.attack_target(), Some(foe));
+        }
+        assert_eq!(w.party_state().selection.ids(), &[hero]);
     }
 
     #[test]
@@ -1175,11 +1232,14 @@ mod tests {
         let area = w.place(a).unwrap().area;
         let foe = w.add(ObjectType::Creature, "enemy", "", area, Position::new(5., 2., 3.));
         w.store_property(foe, HEALTH, PropertyValue::Current, 15.);
-        w.set_group_id(foe, 1);
         w.set_group_hostility(0, 1, 1);
+        w.set_group_id(foe, 1);
         let selected = select_group(&mut w, Some(0b111)).selection;
         let at = Position::new(9., 7., 3.);
-        rules::with_tables(w.ecs_mut(), |game| follow::guest_group_move(game, at, true, &selected));
+        rules::with_tables(w.ecs_mut(), |game| {
+            let group = selection::OrderGroup::for_peer(game.world, 1, &selected).unwrap();
+            follow::move_click_for(game, at, &group);
+        });
         assert_eq!(moves(&w, a).next().unwrap().vectors[0], at);
         assert_ne!(moves(&w, b).next().unwrap().vectors[0], at);
         assert!(moves(&w, hero).next().is_none());
@@ -1187,6 +1247,7 @@ mod tests {
             rules::with_tables(w.ecs_mut(), |game| {
                 group_action(
                     game,
+                    1,
                     &selected,
                     None,
                     &mut None,
@@ -1440,6 +1501,7 @@ mod tests {
 
     fn ability_game(w: &mut Rules, actor: u32) -> Game<'_> {
         use paragon_core::game::abilities::giving::{Acquisition, add_ability};
+        assert_eq!(tick(w).actor, Some(actor));
         let mut game = Game::bare(w);
         game.tables = &AbilityData;
         for id in 1..=8 {
@@ -1618,13 +1680,13 @@ mod tests {
     fn attack_targets_only_a_living_perceived_enemy_in_reach_and_leaves_host_orders_alone() {
         let (mut w, hero, actor, friend) = party();
         let area = w.place(actor).unwrap().area;
+        w.set_group_hostility(0, 1, 1);
         let [near, far, outside] = [3.0, 7.0, 30.0].map(|x| {
             let id = w.add(ObjectType::Creature, "enemy", "", area, Position::new(x, 2.0, 3.0));
             w.store_property(id, HEALTH, PropertyValue::Current, 15.0);
             w.set_group_id(id, 1);
             id
         });
-        w.set_group_hostility(0, 1, 1);
         assert_eq!(refresh_target(&w, actor, None, true), None);
         let seen = [friend, outside, far, near];
         let cycle = |w: &Rules, old| cycle_hostile(w, actor, seen.into_iter(), old);
@@ -1638,7 +1700,20 @@ mod tests {
         assert_eq!(cycle(&w, Some(far)), None);
         w.creature_mut(far).unwrap().concealment.stealth_mode = 0;
         tick(&mut w);
-        rules::with_tables(w.ecs_mut(), |game| GuestControlled::attack(game, actor, far));
+        rules::with_tables(w.ecs_mut(), |game| {
+            act(
+                game,
+                actor,
+                None,
+                &mut None,
+                Input {
+                    caster: Some(actor),
+                    attack: true,
+                    attack_target: Some(far),
+                    ..default()
+                },
+            );
+        });
         assert_eq!(w.creature(actor).unwrap().combat.attack_target(), Some(far));
         let order = w.orders(actor).unwrap().commands.front().unwrap();
         assert_eq!(order.kind, paragon_core::game::commands::ATTACK);

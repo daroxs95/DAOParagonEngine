@@ -447,9 +447,53 @@ pub fn for_script_set_controllable(world: &mut World, o: u32, controllable: bool
 /// +0x194; `EffectsHolder::GetEffectsFlags` 0x00A64740): the movers of a group order (mask 0x81) and the primary
 /// click's (0x80).
 pub fn selection_filtered(world: &World, tables: &dyn Data, mask: i32) -> Vec<u32> {
-    selected_creatures(world)
-        .filter(|&o| queries::effects_flags(world, tables, o) & mask == 0)
-        .collect()
+    OrderGroup::local(world).filtered(world, tables, mask)
+}
+
+/// The control and selection for a single player order. Resolving a remote
+/// order must never temporarily change the campaign's selection, since order
+/// handlers may run scripts that inspect or change it synchronously.
+pub struct OrderGroup<'a> {
+    pub(crate) leader: u32,
+    guest: Option<(u64, &'a [u32])>,
+}
+
+impl<'a> OrderGroup<'a> {
+    pub(crate) fn local(world: &World) -> Self {
+        Self {
+            leader: controlled(world.party_state()),
+            guest: None,
+        }
+    }
+
+    /// Only a host-resolved selection belonging to one connection is eligible.
+    #[cfg(feature = "coop")]
+    pub fn for_peer(world: &World, peer: u64, members: &'a [u32]) -> Option<Self> {
+        let &leader = members.first()?;
+        members
+            .iter()
+            .all(|&id| super::GuestControlled::owner(world, id) == Some(peer))
+            .then_some(Self {
+                leader,
+                guest: Some((peer, members)),
+            })
+    }
+
+    pub(crate) fn peer(&self) -> Option<u64> {
+        self.guest.map(|(peer, _)| peer)
+    }
+
+    pub(crate) fn filtered(&self, world: &World, tables: &dyn Data, mask: i32) -> Vec<u32> {
+        let members = match self.guest {
+            Some((_, ids)) => ids,
+            None => world.party_state().selection.ids(),
+        };
+        members
+            .iter()
+            .copied()
+            .filter(|&id| is_creature(world, id) && queries::effects_flags(world, tables, id) & mask == 0)
+            .collect()
+    }
 }
 
 /// Whether an object is in a room a member stands in (`CCParty::IsObjectInMemberRoom` 0x00637460, called by

@@ -1,7 +1,8 @@
 //! The game mode as Bevy's state (#532): core's controller decides every switch and owns the current mode
 //! (`paragon_core::game_modes::game_mode_controller`), and each switch it made is published as `State<GameMode>`, at
-//! the switch's own point of the frame ([`publish_switch`], core's, from the frame's head at `HostPart::Switched`), for
-//! the app to read. `GameMode` is the state itself and [`ExploreOrCombat`] the state computed from it, both core's;
+//! the switch's own point of the frame ([`publish_switch`], from the frame's head at `HostPart::Switched`), for
+//! the app to read. A guest publishes the host's scene while its own controller remains in explore or combat.
+//! `GameMode` is the state itself and [`ExploreOrCombat`] the state computed from it, both core's;
 //! this module is the app's side: the plugin that installs them, and a run condition.
 //!
 //! Why the switch itself is not Bevy's: `bevy_state` writes `State` before any `OnExit` runs, while the exe's leave
@@ -31,10 +32,42 @@
 
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
-use paragon_core::game_modes::game_mode_controller::GameModeController;
-pub use paragon_core::game_modes::game_mode_controller::publish_switch;
+use paragon_core::game_modes::game_mode_controller::{self, GameModeController, Switch};
 pub use paragon_core::gui::ExploreOrCombat;
 use paragon_core::gui::GameMode;
+
+/// Keep local screens and loading in charge. Returning from a menu during a shared scene goes
+/// straight back to that scene, without briefly re-entering exploration.
+pub fn publish_switch(world: &mut World, switch: Switch) {
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    if switch.entered.is_explore_or_combat() && world.contains_resource::<crate::coop::scene::Playback>() {
+        sync_scene_mode(world);
+        return;
+    }
+    game_mode_controller::publish_switch(world, switch);
+}
+
+/// Enter and leave the same presentation schedules as a local scene. Only the host performs the
+/// gameplay switch (including scripts and event 60). Consecutive lines can share one mode.
+#[cfg(all(feature = "coop", feature = "gui"))]
+pub(crate) fn sync_scene_mode(world: &mut World) {
+    let (Some(state), Some(controller)) = (
+        world.get_resource::<State<GameMode>>(),
+        world.get_resource::<GameModeController>(),
+    ) else {
+        return;
+    };
+    let left = *state.get();
+    let mut entered = controller.mode();
+    if entered.is_explore_or_combat()
+        && let Some(scene) = world.get_resource::<crate::coop::scene::Playback>()
+    {
+        entered = scene.mode();
+    }
+    if left != entered {
+        game_mode_controller::publish_switch(world, Switch { left, entered });
+    }
+}
 
 /// `GameMode` as Bevy's state and [`ExploreOrCombat`], the first in the mode the script world is in when the plugin is
 /// added (explore with none): its first transition, at the start, stands for the game's start.
@@ -102,6 +135,40 @@ mod tests {
         client: Vec<(GameMode, GameMode, usize)>,
     }
 
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    #[test]
+    fn shared_scene_transitions_follow_the_shot_and_yield_to_local_screens() {
+        use crate::coop::scene::Playback;
+        let mut app = App::new();
+        app.init_resource::<GameModeController>()
+            .add_plugins(ModesPlugin)
+            .init_resource::<Seen>()
+            .add_systems(OnEnter(GameMode::Dialog), |mut seen: ResMut<Seen>| seen.enters += 1);
+        app.update();
+        let world = app.world_mut();
+        let published = |world: &World| *world.resource::<State<GameMode>>().get();
+        world.init_resource::<Playback>();
+        sync_scene_mode(world);
+        sync_scene_mode(world);
+        assert_eq!(published(world), GameMode::Dialog);
+        assert_eq!(world.resource::<Seen>().enters, 1, "another line in the same scene");
+        assert_eq!(world.resource::<GameModeController>().mode(), GameMode::Explore);
+        assert!(!world.contains_resource::<State<ExploreOrCombat>>());
+        enter_for_test(world, GameMode::Gui);
+        sync_scene_mode(world);
+        assert_eq!(published(world), GameMode::Gui);
+        enter_for_test(world, GameMode::Combat);
+        assert_eq!(published(world), GameMode::Dialog);
+        assert_eq!(world.resource::<Seen>().enters, 2, "return from the menu");
+        world.resource_mut::<Playback>().script_cut = true;
+        sync_scene_mode(world);
+        assert_eq!(published(world), GameMode::Cutscene);
+        world.remove_resource::<Playback>();
+        sync_scene_mode(world);
+        assert_eq!(published(world), GameMode::Combat);
+        assert!(world.contains_resource::<State<ExploreOrCombat>>());
+    }
+
     /// The world's frame alone over the install, the script world exploring (a mode that runs the world, so the client
     /// pass runs, and takes a queued request), the host parts' schedules empty but for the client pass's probe.
     fn frame_app(install: std::sync::Arc<paragon_assets::Index>) -> App {
@@ -139,6 +206,97 @@ mod tests {
             )
             .add_systems(Update, crate::scripting::world_pass::world_frame);
         app
+    }
+
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    #[test]
+    fn a_remote_script_cut_yields_the_client_pass_to_the_timeline() {
+        use crate::coop::{controls::GuestControls, scene::Playback};
+
+        let mut app = frame_app(crate::test_support::empty_install());
+        app.init_resource::<GuestControls>();
+        app.update();
+        app.init_resource::<Playback>();
+        for (script_cut, expected_passes) in [(false, 2), (true, 2), (true, 2), (false, 3)] {
+            app.world_mut().resource_mut::<Playback>().script_cut = script_cut;
+            sync_scene_mode(app.world_mut());
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().client.len(), expected_passes);
+            assert_eq!(app.world().resource::<GameModeController>().mode(), GameMode::Explore);
+        }
+    }
+
+    #[cfg(feature = "coop")]
+    #[test]
+    fn a_guest_never_drains_campaign_events_during_the_loading_screen_outro() {
+        use crate::coop::controls::GuestControls;
+        use crate::scripting::rules;
+        use crate::ui::loadscreen::LoadScreen;
+        use paragon_core::scripting::events::EventData;
+
+        let mut app = frame_app(crate::test_support::empty_install());
+        app.init_resource::<GuestControls>().init_resource::<LoadScreen>();
+        app.world_mut().resource_mut::<LoadScreen>().up = true;
+        let game = rules::rules_mut(app.world_mut());
+        game.game_mode_controller_mut().set_mode_for_test(GameMode::Loading);
+        game.interface_mut().loading.active = false;
+        let mut event = EventData::new(1001);
+        event.target = game.module();
+        game.add_event_now(event.target, event);
+        for _ in 0..3 {
+            app.update();
+            let game = rules::rules(app.world());
+            assert_eq!(game.game_mode_controller().mode(), GameMode::Explore);
+            assert!(game.has_queued(1001));
+        }
+        assert_eq!(app.world().resource::<Seen>().client.len(), 3);
+    }
+
+    #[cfg(feature = "coop")]
+    #[test]
+    fn guests_run_the_shared_frame_without_advancing_the_campaign() {
+        use crate::coop::{controls::GuestControls, replica};
+        use crate::scripting::{rules, world_pass::owns_campaign};
+        use paragon_core::frame::RemoteCampaign;
+        use paragon_core::scripting::events::EventData;
+
+        #[derive(Resource, Default)]
+        struct Writes {
+            entry: usize,
+            commands: usize,
+            impacts: usize,
+        }
+        let mut app = frame_app(crate::test_support::empty_install());
+        app.init_resource::<GuestControls>()
+            .init_resource::<Writes>()
+            .add_systems(FrameSwitched, |mut writes: ResMut<Writes>| writes.entry += 1)
+            .add_systems(
+                ClientPass,
+                (|mut writes: ResMut<Writes>| writes.commands += 1).run_if(owns_campaign),
+            )
+            .add_systems(ClientProjectiles, |mut writes: ResMut<Writes>| writes.impacts += 1);
+        let game = rules::rules_mut(app.world_mut());
+        let mut event = EventData::new(1001);
+        event.target = game.module();
+        game.add_event_now(event.target, event);
+        game.set_game_mode(GameMode::Dialog, false);
+        game.set_game_mode(GameMode::Gui, false);
+        app.update();
+        let seen = app.world().resource::<Seen>();
+        assert_eq!(seen.client, [(GameMode::Gui, GameMode::Gui, 1)]);
+        assert!(app.world().contains_resource::<RemoteCampaign>());
+        assert!(rules::rules(app.world()).has_queued(1001));
+        let writes = app.world().resource::<Writes>();
+        assert_eq!((writes.entry, writes.commands, writes.impacts), (0, 0, 0));
+
+        // A new local campaign in the same process must regain authority.
+        app.world_mut().remove_resource::<GuestControls>();
+        replica::reset(app.world_mut());
+        assert!(!app.world().contains_resource::<RemoteCampaign>());
+        app.update();
+        assert_eq!(app.world().resource::<Seen>().client.len(), 2);
+        let writes = app.world().resource::<Writes>();
+        assert_eq!((writes.entry, writes.commands, writes.impacts), (1, 1, 1));
     }
 
     /// When the frame's switch enters a mode, `State<GameMode>` shall equal core's mode and the mode's `OnEnter` shall

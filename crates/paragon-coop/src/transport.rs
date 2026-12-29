@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-pub(crate) const MAGIC: &[u8; 8] = b"DAONAT08";
+pub(crate) const MAGIC: &[u8; 8] = b"DAONAT09";
 const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 // Includes two bounded lists of world objects and escaped labels in a crowded area.
 const SNAP_LIMIT: usize = 384 * 1024;
@@ -113,15 +113,15 @@ struct Server {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlMode {
     Blocked,
-    Play,
+    Play(u32),
     // Bit 0 allows a skip for the speaker. Bits 1-32 allow a visible reply or vote.
     Reply(u32, u64),
 }
 
 impl ControlMode {
     fn from_snapshot(snapshot: &Snapshot) -> Self {
-        if snapshot.accepts_input() {
-            Self::Play
+        if let Some(actor) = snapshot.actor.filter(|_| snapshot.accepts_input()) {
+            Self::Play(actor)
         } else if let Some(view) = snapshot.dialogue.as_ref() {
             let allowed = (0..=crate::DialogueView::MAX_REPLIES)
                 .filter(|&n| view.accepts((view.generation, n)))
@@ -134,11 +134,24 @@ impl ControlMode {
 
     fn accepts(self, input: Input) -> bool {
         match (self, input.reply) {
-            (Self::Play, None) => true,
+            (Self::Play(actor), None) => input.caster.is_none_or(|id| id == actor),
             (Self::Reply(current, allowed), Some((generation, choice))) => {
                 current == generation && choice <= crate::DialogueView::MAX_REPLIES && allowed & (1 << choice) != 0
             }
             _ => false,
+        }
+    }
+
+    fn transition(self, next: Self, controls: &mut Controls) {
+        if self == next {
+            return;
+        }
+        if matches!((self, next), (Self::Play(_), Self::Play(_))) {
+            // A sequence of portrait clicks can straddle the confirmation of
+            // its first selection. Only those clicks survive reassignment.
+            controls.retain_selection();
+        } else {
+            *controls = Controls::default();
         }
     }
 }
@@ -263,9 +276,7 @@ impl Host {
         let Some(seat) = server.seats.iter_mut().find(|seat| seat.id == id) else {
             return Ok(());
         };
-        if seat.mode != mode {
-            seat.controls = Controls::default();
-        }
+        seat.mode.transition(mode, &mut seat.controls);
         seat.mode = mode;
         seat.state = Arc::new(snapshot);
         seat.published_events = seat.events.as_ref().map_or(0, Vec::len);
@@ -554,13 +565,13 @@ fn write_world(shared: &Shared, s: &mut TcpStream, id: u64) -> io::Result<()> {
             previous = None;
         }
         let (kind, data) = encode_snapshot(previous.as_deref(), &state, base)?;
-        packet(s, kind, epoch, &data)?;
-        previous = Some(state);
-        // Only world records count toward the delta baseline and acknowledgements.
-        // The socket delivers these batches after their world, before any new epoch.
+        // The world record commits the preceding batches. A render poll between
+        // packets must never recover a play before it sees the native order.
         for batch in events.chunks(EVENT_BATCH) {
             packet(s, EVENTS, epoch, &serde_json::to_vec(batch)?)?;
         }
+        packet(s, kind, epoch, &data)?;
+        previous = Some(state);
         thread::park_timeout(HEARTBEAT);
     }
 }
@@ -572,6 +583,8 @@ struct Remote {
     checkpoint: Option<Vec<u8>>,
     world: Option<Arc<Snapshot>>,
     events: Vec<PresentationEvent>,
+    /// Validated events waiting for their world record. Invisible to poll_frame.
+    staged: Vec<PresentationEvent>,
     received: Option<Instant>,
     input_epoch: u32,
     frame: Option<Instant>,
@@ -738,13 +751,13 @@ fn receive_events(remote: &Mutex<Remote>, epoch: u32, data: &[u8]) -> io::Result
         return Err(bad("Invalid presentation batch"));
     }
     let mut state = remote.lock().unwrap();
-    if epoch != state.epoch || state.world.is_none() {
+    if epoch == 0 || epoch != state.epoch {
         return Err(bad("Unexpected presentation epoch"));
     }
-    if state.events.len() + batch.len() > EVENT_BACKLOG {
+    if state.events.len() + state.staged.len() + batch.len() > EVENT_BACKLOG {
         return Err(bad("Presentation backlog exceeded"));
     }
-    state.events.extend(batch);
+    state.staged.extend(batch);
     Ok(())
 }
 
@@ -790,7 +803,13 @@ fn read_world(remote: &Mutex<Remote>, s: &mut TcpStream) -> io::Result<()> {
                     return Err(bad("Wrong snapshot epoch"));
                 }
                 state.frames = state.frames.checked_add(1).ok_or_else(|| bad("Session is too long"))?;
+                if let Some(previous) = state.world.as_deref() {
+                    ControlMode::from_snapshot(previous)
+                        .transition(ControlMode::from_snapshot(&snapshot), &mut state.commands);
+                }
                 state.world = Some(Arc::new(snapshot));
+                let Remote { events, staged, .. } = &mut *state;
+                events.append(staged);
                 state.received = Some(Instant::now());
             }
             _ => return Err(bad("Unexpected message")),
@@ -859,6 +878,32 @@ mod tests {
     }
 
     #[test]
+    fn reassignment_invalidates_the_old_actors_input_on_both_ends() {
+        let now = Instant::now();
+        let mut controls = Controls::default();
+        let order = Input {
+            caster: Some(11),
+            walk: Some([1., 0., 0.]),
+            y: 1.,
+            ..Default::default()
+        };
+        controls.accept(
+            Input {
+                next: true,
+                ..Default::default()
+            },
+            now,
+        );
+        controls.accept(order, now);
+        assert!(ControlMode::Play(11).accepts(order));
+        assert!(!ControlMode::Play(12).accepts(order));
+        ControlMode::Play(11).transition(ControlMode::Play(12), &mut controls);
+        assert!(controls.poll(now).next);
+        let next = controls.poll(now);
+        assert!(next.walk.is_none() && next.y == 0.);
+    }
+
+    #[test]
     fn dialogue_input_is_exclusive_bounded_and_delivered_once() {
         let mut snapshot = Snapshot {
             dialogue: Some(crate::DialogueView {
@@ -880,7 +925,7 @@ mod tests {
         };
         assert!(reply.valid() && mode.accepts(reply));
         assert!(!mode.accepts(Input::default()));
-        assert!(!ControlMode::Play.accepts(reply));
+        assert!(!ControlMode::Play(7).accepts(reply));
         assert!(!mode.accepts(Input {
             reply: Some((2, 1)),
             ..reply
@@ -1055,8 +1100,46 @@ mod tests {
             receive_events(&remote, 2, &batch).unwrap();
         }
         assert!(receive_events(&remote, 2, &data).is_err());
-        assert_eq!(remote.lock().unwrap().events.len(), EVENT_BACKLOG);
+        assert_eq!(remote.lock().unwrap().staged.len(), EVENT_BACKLOG);
+        assert!(remote.lock().unwrap().events.is_empty());
         assert_eq!(remote.lock().unwrap().frames, 0);
+    }
+
+    #[test]
+    fn a_split_publication_releases_its_events_and_world_together() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        let remote = Arc::new(Mutex::new(Remote {
+            epoch: 1,
+            world: Some(Arc::default()),
+            ..Default::default()
+        }));
+        let incoming = remote.clone();
+        let receiver = thread::spawn(move || read_world(&incoming, &mut reader));
+        packet(&mut writer, EVENTS, 1, &serde_json::to_vec(&[placement(42)]).unwrap()).unwrap();
+        eventually(|| !remote.lock().unwrap().staged.is_empty());
+        {
+            let state = remote.lock().unwrap();
+            assert!(state.events.is_empty());
+            assert_eq!(state.world.as_ref().unwrap().world_ms, 0);
+            assert_eq!(state.frames, 0);
+        }
+        let next = Snapshot {
+            world_ms: 100,
+            ..Default::default()
+        };
+        let (kind, data) = encode_snapshot(None, &next, 0).unwrap();
+        packet(&mut writer, kind, 1, &data).unwrap();
+        eventually(|| remote.lock().unwrap().frames == 1);
+        {
+            let state = remote.lock().unwrap();
+            assert_eq!(state.events, [placement(42)]);
+            assert!(state.staged.is_empty());
+            assert_eq!(state.world.as_ref().unwrap().world_ms, 100);
+        }
+        drop(writer);
+        assert!(receiver.join().unwrap().is_err());
     }
 
     #[test]

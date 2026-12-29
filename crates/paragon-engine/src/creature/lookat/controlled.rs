@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use paragon_core::animation::look_at::{CursorHover, Globals, Slot2, controlled_look_offset};
 use paragon_core::game::combat::CreatureData;
+use paragon_core::gui::GameMode;
 use paragon_core::input::cursor::{HoverStep, cursor_hover_step};
 use paragon_core::scripting::value::OBJECT_INVALID;
 use paragon_core::world::state::object_table::{ObjectId, Objects};
@@ -39,7 +40,7 @@ pub(crate) fn controlled_look(
     In(spot): In<Option<(u32, bool)>>,
     frame: Res<Time<crate::frame::Frame>>,
     mut random: ResMut<paragon_core::random::Randoms>,
-    controller: Res<paragon_core::game_modes::game_mode_controller::GameModeController>,
+    mode: Res<State<GameMode>>,
     input: Res<paragon_core::input::InputState>,
     inputs: Option<Res<crate::input::Inputs>>,
     camera: Option<Res<crate::camera::GameCamera>>,
@@ -58,7 +59,7 @@ pub(crate) fn controlled_look(
     let dt = frame.delta_secs();
     let lead = controlled.iter().next();
     let camera = camera.as_deref().filter(|c| c.is_on());
-    let active = controller.mode().is_explore_or_combat() && lead.is_some() && camera.is_some();
+    let active = mode.get().is_explore_or_combat() && lead.is_some() && camera.is_some();
     let mut writes = [None; 2];
     let mut cursor_cleared = false;
     let mut offset = (0.0, 0.0);
@@ -70,7 +71,7 @@ pub(crate) fn controlled_look(
             .is_some_and(|i| i.is_down(paragon_core::input::tables::NumberedInput::FreeLookMode));
         // Combat's `UpdateLookAtOffset` does nothing (core's `GameMode::updates_look_at_offset`): the offset stays (0,
         // 0).
-        if controller.mode().updates_look_at_offset() {
+        if mode.get().updates_look_at_offset() {
             // The pitch goes where the camera is above the roof cutoff over its focus (the controller's slot 0x38,
             // 0x0076F6E0, at 0x0070B91D), which is not the tactical view's flag; with no area's cutoff, the default's.
             let above = cutoff.as_deref().map_or_else(
@@ -180,6 +181,7 @@ mod tests {
         let mut frame = Time::<crate::frame::Frame>::default();
         frame.advance_by(FRAME);
         app.insert_resource(frame)
+            .insert_resource(State::new(GameMode::Explore))
             .add_message::<ResetCursor>()
             .add_systems(Update, cursor_spot.pipe(controlled_look));
         // A reader of `Time` or `Time<Virtual>` would fail the system's parameters here: neither clock exists.
@@ -191,5 +193,40 @@ mod tests {
             FRAME,
             "the look leaves the frame clock as it found it"
         );
+    }
+
+    #[test]
+    fn a_published_scene_releases_hover_even_if_the_campaign_controller_stays_in_explore() {
+        let mut app = App::new();
+        let mut game = paragon_core::world::World::default();
+        game.game_mode_controller_mut().set_mode_for_test(GameMode::Explore);
+        crate::scripting::rules::rules_into(app.world_mut(), game);
+        let mut camera = crate::camera::GameCamera::default();
+        camera.set_on(true);
+        app.insert_resource(camera)
+            .init_resource::<Time<crate::frame::Frame>>()
+            .insert_resource(UnderCursor::Object(42))
+            .add_message::<ResetCursor>()
+            .add_systems(Update, (|| Some((42_u32, false))).pipe(controlled_look));
+        app.world_mut()
+            .spawn((crate::movement::follow::Controlled, Transform::IDENTITY));
+
+        // The same creature stays under the cursor. Only leaving exploration clears its target.
+        for (mode, clears) in [
+            (GameMode::Explore, 0),
+            (GameMode::Dialog, 1),
+            (GameMode::Gui, 0),
+            (GameMode::Dialog, 0),
+            (GameMode::Explore, 0),
+            (GameMode::Cutscene, 1),
+        ] {
+            app.insert_resource(State::new(mode));
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<Messages<ResetCursor>>().drain().count(),
+                clears,
+                "{mode:?}"
+            );
+        }
     }
 }

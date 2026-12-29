@@ -39,7 +39,12 @@ enum Which {
 /// lootable bag, else 0; a hostile 4; one with a conversation 3 (not in combat); else 0. An item 7. A placeable 8 when
 /// it is active and either action it offers is not 0.
 pub fn get_primary_action_kind(world: &World, data: &dyn Data, object: u32) -> i32 {
-    kind(world, data, object, Which::Primary)
+    let actor = crate::game::party::selection::controlled(world.party_state());
+    primary_action_kind_for(world, data, actor, object)
+}
+
+pub(super) fn primary_action_kind_for(world: &World, data: &dyn Data, actor: u32, object: u32) -> i32 {
+    kind(world, data, actor, object, Which::Primary)
 }
 
 /// `GetSecondaryActionKind` (0x0070CC50, ID 16226): the kind Shift's click carries out.
@@ -49,15 +54,16 @@ pub fn get_primary_action_kind(world: &World, data: &dyn Data, object: u32) -> i
 /// (+0x790) is not -1 (lootable or not, there still or not), else 0; then as the primary. A placeable: active and with
 /// an Action1 not 0 gives 8, or 4 (an attack) when that action is 4, Destroy.
 pub(crate) fn get_secondary_action_kind(world: &World, data: &dyn Data, object: u32) -> i32 {
-    kind(world, data, object, Which::Secondary)
+    let actor = crate::game::party::selection::controlled(world.party_state());
+    kind(world, data, actor, object, Which::Secondary)
 }
 
-fn kind(world: &World, data: &dyn Data, object: u32, which: Which) -> i32 {
+fn kind(world: &World, data: &dyn Data, actor: u32, object: u32, which: Which) -> i32 {
     let Some(o) = world.get(object) else {
         return KIND_NONE;
     };
     match o.kind {
-        ObjectType::Creature => creature_kind(world, data, o, which),
+        ObjectType::Creature => creature_kind(world, data, actor, o, which),
         ObjectType::Item => KIND_ITEM,
         ObjectType::Placeable if world.standing(object).is_some_and(interactive) => {
             let action = |n| crate::world::objects::placeable::placeable_action(world, data, object, n);
@@ -76,9 +82,8 @@ fn kind(world: &World, data: &dyn Data, object: u32, which: Which) -> i32 {
     }
 }
 
-fn creature_kind(world: &World, data: &dyn Data, target: &Object, which: Which) -> i32 {
+fn creature_kind(world: &World, data: &dyn Data, controlled: u32, target: &Object, which: Which) -> i32 {
     let creature = target.id;
-    let controlled = crate::game::party::selection::controlled(world.party_state());
     if creature == controlled {
         return KIND_NONE;
     }

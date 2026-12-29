@@ -122,7 +122,7 @@ pub(super) fn fade_near(
     mut shapes: NearShapes,
     pass: NearPass,
     object_table: Option<Res<Objects>>,
-    mode: Option<Res<paragon_core::game_modes::game_mode_controller::GameModeController>>,
+    mode: Option<Res<State<paragon_core::gui::GameMode>>>,
     near: Option<ResMut<NearFade>>,
     mut object_fades: Query<(&Object, &mut ModelState)>,
     mut read: Local<HashMap<String, Arc<Vec<paragon_assets::PhysicsShape>>>>,
@@ -182,7 +182,7 @@ pub(super) fn fade_near(
             .map_or(1.0, |(_, model)| model.scene.alpha())
     };
     let dt = time.delta_secs().min(MANAGER_STEP);
-    state.fade_nearby_objects(dt, mode.mode(), overlap, fade_of, |id, alpha| fades.push((id, alpha)));
+    state.fade_nearby_objects(dt, *mode.get(), overlap, fade_of, |id, alpha| fades.push((id, alpha)));
     for (id, alpha) in fades.drain(..) {
         if let Some(entity) = table.entity(id)
             && let Ok((object, mut model)) = object_fades.get_mut(entity)
@@ -301,6 +301,56 @@ mod tests {
             volume: 0.0,
             mask,
         }
+    }
+
+    #[cfg(all(feature = "coop", feature = "gui"))]
+    #[test]
+    fn guest_closeups_release_near_fade_until_the_shot_ends() {
+        use crate::coop::scene::Playback;
+        use crate::creature::figure::FigureOf;
+        use crate::world::level::{Install, LevelRoot};
+        use paragon_core::gui::GameMode;
+
+        let mut app = App::new();
+        let rules = paragon_core::world::World::install(app.world_mut());
+        rules.game_mode_controller_mut().set_mode_for_test(GameMode::Explore);
+        let hero = rules.hero();
+        let object = rules.entity_of(hero).unwrap();
+        let mut time = Time::<Real>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        let mut game = crate::camera::GameCamera {
+            on: true,
+            placed: true,
+            ..default()
+        };
+        game.rig.place = [0.; 4];
+        app.insert_resource(game)
+            .insert_resource(time)
+            .insert_resource(Install(crate::test_support::empty_install()))
+            .add_plugins(crate::modes::ModesPlugin)
+            .init_resource::<NearFade>()
+            .add_systems(Update, fade_near);
+        app.world_mut().spawn((LevelRoot, GlobalTransform::IDENTITY));
+        let drawing = app.world_mut().spawn(Draws(object)).id();
+        let chest = app.world_mut().spawn(GlobalTransform::IDENTITY).id();
+        let sphere = body(paragon_assets::ShapeKind::Sphere, BODY_MASK);
+        app.world_mut()
+            .spawn((FigureOf(drawing), BodyShapes(vec![(chest, Affine3A::IDENTITY, sphere)])));
+
+        for script_cut in [false, true] {
+            app.update();
+            assert!(app.world().resource::<NearFade>().is_faded_object(hero));
+            let mut scene = Playback::default();
+            scene.script_cut = script_cut;
+            app.insert_resource(scene);
+            crate::modes::sync_scene_mode(app.world_mut());
+            app.update();
+            assert!(!app.world().resource::<NearFade>().is_faded_object(hero));
+            app.world_mut().remove_resource::<Playback>();
+            crate::modes::sync_scene_mode(app.world_mut());
+        }
+        app.update();
+        assert!(app.world().resource::<NearFade>().is_faded_object(hero));
     }
 
     /// The exe's query is exact on the shape (its last argument 1 at 0x0082EA8C), not on its bounds: a capsule turned

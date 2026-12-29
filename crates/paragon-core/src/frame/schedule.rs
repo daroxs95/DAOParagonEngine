@@ -6,6 +6,18 @@ use crate::scripting::events::Dispatched;
 use crate::world::World;
 use crate::world::objects::plot_actions::update_module;
 
+/// Installed for a world whose campaign decisions arrive from another machine.
+/// The role is sampled once at the frame boundary. Client systems and the core
+/// walk must agree on which side owns a hit, command, or script callback.
+#[derive(bevy_ecs::resource::Resource, Default)]
+pub struct RemoteCampaign;
+
+impl RemoteCampaign {
+    pub fn active(world: &World) -> bool {
+        world.ecs().contains_resource::<Self>()
+    }
+}
+
 /// How a step of the frame is gated (the head's step 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -98,7 +110,11 @@ pub const FRAME: [Declared; 9] = [
 /// in the client update), the cooldowns' tick (`TickCooldowns` 0x0071CA70), the quickbar's step and rebuild
 /// (0x006BD6B0, 0x006BD6BE). The drain after it so reads them as this frame's pass left them.
 pub fn client_parts(f: &mut Game<'_>, seconds: f32) {
-    crate::game::combat::decay::decay_corpses_shown(f, seconds); // 0x006BD58C
+    // Corpse decay can destroy campaign objects. Ring centres, cooldown
+    // prediction and quickbar state are ordinary client updates on every peer.
+    if !RemoteCampaign::active(f.world) {
+        crate::game::combat::decay::decay_corpses_shown(f, seconds); // 0x006BD58C
+    }
     crate::game::combat::melee_ring::update_melee_ring_centres_shown(f.world, seconds); // 0x006BD5F4
     crate::world::properties::tick_cooldowns(f.world, seconds); // TickCooldowns 0x0071CA70
     crate::gui::quickbar::update_quickbars_in_client_update(f, seconds); // 0x006BD6B0, 0x006BD6BE
@@ -117,14 +133,29 @@ pub fn drain(game: &mut Game<'_>, done: &mut Dispatched) {
     done.absorb(drained);
 }
 
+/// A remote scene publishes the same mode as a local one, without running a
+/// second campaign switch. Sample it after the switch has been published.
+fn client_mode(world: &World) -> crate::gui::GameMode {
+    if RemoteCampaign::active(world)
+        && let Some(mode) = world
+            .ecs()
+            .get_resource::<bevy_state::state::State<crate::gui::GameMode>>()
+    {
+        return *mode.get();
+    }
+    world.game_mode_controller().mode()
+}
+
 /// Core's part of the mode's update (the mode's slot +0x20, CALL at 0x00641FEA): the explore mode lets a colour fade go
 /// (`GameModeExplore::Update` 0x00712F90, 0x0071318F; combat's update is the explore mode's), and `GameMode::Update`
 /// (0x00694640) updates the module where the mode allows (0x006946B9, [`update_module`]).
 pub fn mode_update(game: &mut Game<'_>, seconds: f32) {
-    if game.world.game_mode_controller().mode().is_explore_or_combat() {
+    if client_mode(game.world).is_explore_or_combat() {
         game.world.frame_effects_mut().explore_colour_fade(seconds);
     }
-    update_module(game, seconds);
+    if !RemoteCampaign::active(game.world) {
+        update_module(game, seconds);
+    }
 }
 
 /// One frame as it is walked: where it stands in [`FRAME`], whether its mode runs the world, its seconds, and the
@@ -133,6 +164,7 @@ pub fn mode_update(game: &mut Game<'_>, seconds: f32) {
 #[derive(Debug)]
 pub struct FrameRun {
     at: usize,
+    remote: bool,
     runs_world: bool,
     seconds: f32,
     /// The frame timer's step (`EclipseGame` +0xB4, `GetDeltaSeconds` at 0x005D7591), which `FrameUpdate` 0x005D7560
@@ -161,10 +193,12 @@ impl FrameRun {
         frame_seconds: f32,
     ) -> Self {
         world.advance_clock(elapsed);
+        let remote = RemoteCampaign::active(world);
         let switched = world.update_game_mode(modes);
         let mode = world.game_mode_controller().mode();
         Self {
             at: 0,
+            remote,
             runs_world: mode != crate::gui::GameMode::Invalid && mode.runs_world(),
             seconds,
             frame_seconds,
@@ -193,6 +227,14 @@ impl FrameRun {
             }
             let declared = FRAME.get(self.at)?;
             self.at += 1;
+            // A new step has to be classified explicitly. Never run campaign
+            // scripts, projectile impacts, AI or area transitions a second time.
+            if self.remote && !declared.step.runs_on_client() {
+                continue;
+            }
+            if self.remote && declared.step == Step::Client {
+                self.runs_world = client_mode(f.world).runs_world();
+            }
             let world_update = matches!(declared.step, Step::Objects | Step::AreaStep) && self.load_update;
             if declared.gate == Gate::Mode && !self.runs_world && !world_update {
                 continue;
@@ -226,6 +268,15 @@ impl FrameRun {
                 Step::AreaLoad => crate::world::area::area_load_finish(f, done),
                 Step::ModeUpdate => mode_update(f, self.frame_seconds),
             }
+        }
+    }
+}
+
+impl Step {
+    fn runs_on_client(self) -> bool {
+        match self {
+            Self::Switched | Self::Client | Self::ClientParts | Self::ModeUpdate => true,
+            Self::Projectiles | Self::Drain | Self::Objects | Self::AreaStep | Self::AreaLoad => false,
         }
     }
 }

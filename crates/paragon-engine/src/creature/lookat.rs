@@ -109,11 +109,7 @@ impl Plugin for LookAtPlugin {
                 Update,
                 update_look_at
                     .after(crate::conversation::cutscene::CutsceneStepSet)
-                    .run_if(
-                        |mode: Option<Res<paragon_core::game_modes::game_mode_controller::GameModeController>>| {
-                            mode.is_some_and(|m| !m.runs_world())
-                        },
-                    ),
+                    .run_if(crate::modes::mode_is(|mode| !mode.runs_world())),
             )
             .add_systems(
                 PostUpdate,

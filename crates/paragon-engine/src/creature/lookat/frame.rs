@@ -131,7 +131,7 @@ pub(crate) fn update_look_at(
     });
     let player = leader.unwrap_or(hero);
     let talking = f.dialogue.as_ref().is_some_and(|d| d.is_playing());
-    let world_runs = f.mode.as_ref().is_none_or(|m| m.runs_world());
+    let world_runs = f.mode.as_ref().is_none_or(|m| m.get().runs_world());
     let data = InstallData::of(f.install.as_deref().map(|install| install.0.as_ref()));
     let to_level = f.hierarchy.to_level();
     let mut cut = f
@@ -347,7 +347,7 @@ pub(crate) struct LookFrame<'w, 's> {
     ids: Query<'w, 's, &'static ObjectId>,
     dialogue: Option<Res<'w, Dialogue>>,
     cutscenes: Option<ResMut<'w, Cutscenes>>,
-    mode: Option<Res<'w, paragon_core::game_modes::game_mode_controller::GameModeController>>,
+    mode: Option<Res<'w, State<paragon_core::gui::GameMode>>>,
     figures: Query<
         'w,
         's,

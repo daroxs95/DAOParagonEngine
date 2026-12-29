@@ -21,7 +21,7 @@ fn coop_guest_ownership_suspends_auto_follow_and_tactics_without_changing_saved_
     let entity = w.entity_of(guest).unwrap();
     let ai = |w: &mut World| crate::test_support::call(w, hero, IS_PARTY_AI_ENABLED, &[Value::Object(guest)]);
     assert_eq!(ai(&mut w), [Value::Int(1)]);
-    w.ecs_mut().entity_mut(entity).insert(GuestControlled);
+    w.ecs_mut().entity_mut(entity).insert(GuestControlled(1));
     follow_update(&mut commands(&mut w).game);
     assert!(goal(&w, guest).is_none());
     assert!(goal(&w, ally).is_some());
